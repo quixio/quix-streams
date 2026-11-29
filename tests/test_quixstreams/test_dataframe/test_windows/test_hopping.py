@@ -1014,6 +1014,42 @@ class TestHoppingWindow:
             if 1000 < start + duration_ms <= 1400
         ]
 
+    def test_hopping_partition_expiration_of_skipped_windows(
+        self, hopping_window_definition_factory, state_manager
+    ):
+        window_def = hopping_window_definition_factory(duration_ms=100, step_ms=30)
+        window = window_def.count()
+        window.final(closing_strategy="partition")
+        store = state_manager.get_store(stream_id="test", store_name=window.name)
+        store.assign_partition(0)
+        key = b"key"
+        with store.start_partition_transaction(0) as tx:
+            # State left by the code which ignored the offset: windows which ended
+            # before the "last expired" value (a multiple of the step) are stored
+            state = tx.as_state(prefix=key)
+            for start in (840, 870):
+                state.update_window(start, start + 100, value=1, timestamp_ms=start)
+            tx.set_expiry_checkpoint(990)
+
+            # No window end between 990 and 995 yet
+            _, expired = process(
+                window, value=1, key=key, transaction=tx, timestamp_ms=995
+            )
+            assert expired == []
+
+            _, expired = process(
+                window, value=1, key=key, transaction=tx, timestamp_ms=1000
+            )
+            assert sorted(expired, key=lambda item: item[1]["start"]) == [
+                (key, {"start": 840, "end": 940, "value": 1}),
+                (key, {"start": 870, "end": 970, "value": 1}),
+                (key, {"start": 900, "end": 1000, "value": 1}),
+            ]
+            assert all(
+                tx.as_state(prefix=key).get_window(start, start + 100) is None
+                for start in (840, 870, 900)
+            )
+
     def test_hopping_key_expiration_to_partition(
         self, hopping_window_definition_factory, state_manager
     ):
