@@ -206,12 +206,13 @@ class FixedTimeWindow(TimeWindow):
 
         if self._closing_strategy == ClosingStrategy.PARTITION:
             latest_expired_window_end = transaction.get_latest_expired(prefix=b"")
-            latest_timestamp = max(timestamp_ms, latest_expired_window_end)
+            max_expired_window_end = max(
+                timestamp_ms - grace_ms, latest_expired_window_end
+            )
         else:
             state_ts = state.get_latest_timestamp() or 0
             latest_timestamp = max(timestamp_ms, state_ts)
-
-        max_expired_window_end = latest_timestamp - grace_ms
+            max_expired_window_end = latest_timestamp - grace_ms
         max_expired_window_start = max_expired_window_end - duration_ms
         updated_windows: list[WindowKeyResult] = []
         triggered_windows: list[WindowKeyResult] = []
