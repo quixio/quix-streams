@@ -75,6 +75,8 @@ _default_consumer_extra_config = {
 consumer_extra_config_overrides = {"partition.assignment.strategy": "range"}
 
 _default_max_poll_interval_ms = 300000
+# The librdkafka default for "transaction.timeout.ms"
+_default_transaction_timeout_ms = 60000
 
 # Fraction of max.poll.interval.ms allotted to each bounded flush during a
 # partition revoke. The revoke runs inside the rebalance callback (itself inside
@@ -462,6 +464,8 @@ class Application:
             sink_manager=self._sink_manager,
             dataframe_registry=self._dataframe_registry,
             revoke_flush_timeout=self._config.revoke_flush_timeout,
+            max_poll_interval=self._config.flush_timeout,
+            transaction_timeout=self._config.transaction_timeout,
         )
         self._run_tracker = RunTracker()
 
@@ -1474,6 +1478,15 @@ class ApplicationConfig(BaseSettings):
     @property
     def revoke_flush_timeout(self) -> float:
         return self.flush_timeout * _REVOKE_FLUSH_FRACTION
+
+    @property
+    def transaction_timeout(self) -> float:
+        return (
+            self.producer_extra_config.get(
+                "transaction.timeout.ms", _default_transaction_timeout_ms
+            )
+            / 1000
+        )  # convert to seconds
 
     @property
     def exactly_once(self) -> bool:

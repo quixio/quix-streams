@@ -9,6 +9,7 @@ expired entries are evicted by the next checkpoints.
 """
 
 import itertools
+import logging
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -120,3 +121,71 @@ class TestSweepTimeBudget:
                 _checkpoint(partition, 2, {"advance": "t"}, timestamp=5000)
 
             assert _live_keys(partition) == EXPIRED_KEYS  # 10 - 1 evicted + "advance"
+
+
+def _sweep_logs(caplog, level: int) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == level and r.getMessage().startswith("TTL sweep")
+    ]
+
+
+@pytest.mark.parametrize("tombstones", [True, False], ids=["on-path", "off-path"])
+class TestSweepLogging:
+    """
+    A slow sweep, or a sweep that the time budget stopped, must be visible at
+    INFO level with its duration and counts. A fast sweep stays at DEBUG level.
+    """
+
+    def test_fast_sweep_is_not_logged_at_info(
+        self, store_partition_factory, tombstones, caplog
+    ):
+        options = _options(ttl_changelog_tombstones=tombstones)
+        with store_partition_factory(options=options) as partition:
+            _seed_expiring_keys(partition)
+            with caplog.at_level(logging.DEBUG):
+                _checkpoint(partition, 2, {"advance": "t"}, timestamp=5000)
+
+        assert _sweep_logs(caplog, logging.INFO) == []
+        (message,) = _sweep_logs(caplog, logging.DEBUG)
+        assert f"visited={EXPIRED_KEYS}" in message
+
+    def test_slow_sweep_is_logged_at_info(
+        self, store_partition_factory, tombstones, caplog
+    ):
+        options = _options(ttl_changelog_tombstones=tombstones)
+        with store_partition_factory(options=options) as partition:
+            _seed_expiring_keys(partition)
+            with (
+                caplog.at_level(logging.INFO),
+                patch(
+                    "quixstreams.state.rocksdb.partition.time.monotonic",
+                    _slow_clock(1.0),
+                ),
+            ):
+                _checkpoint(partition, 2, {"advance": "t"}, timestamp=5000)
+
+        (message,) = _sweep_logs(caplog, logging.INFO)
+        assert f"{EXPIRED_KEYS} expired entries" in message
+        assert f"visited={EXPIRED_KEYS}" in message
+        assert "duration=" in message
+        assert "stopped_by=none" in message
+
+    def test_sweep_stopped_by_time_budget_is_logged_at_info(
+        self, store_partition_factory, tombstones, caplog
+    ):
+        options = _options(ttl_changelog_tombstones=tombstones, max_sweep_duration=3.5)
+        with store_partition_factory(options=options) as partition:
+            _seed_expiring_keys(partition)
+            with (
+                caplog.at_level(logging.INFO),
+                patch(
+                    "quixstreams.state.rocksdb.partition.time.monotonic",
+                    _slow_clock(1.0),
+                ),
+            ):
+                _checkpoint(partition, 2, {"advance": "t"}, timestamp=5000)
+
+        (message,) = _sweep_logs(caplog, logging.INFO)
+        assert "stopped_by=max_sweep_duration" in message

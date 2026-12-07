@@ -40,6 +40,10 @@ class ProcessingContext:
     # -1.0 = librdkafka "infinite" (preserves legacy behavior if unset); the
     # Application always supplies ApplicationConfig.revoke_flush_timeout.
     revoke_flush_timeout: float = -1.0
+    # "max.poll.interval.ms" and "transaction.timeout.ms" in seconds. The
+    # checkpoint uses them only to warn when a commit gets close to a timeout.
+    max_poll_interval: Optional[float] = None
+    transaction_timeout: Optional[float] = None
 
     _checkpoint: Optional[Checkpoint] = dataclasses.field(
         init=False, repr=False, default=None
@@ -92,6 +96,8 @@ class ProcessingContext:
             dataframe_registry=self.dataframe_registry,
             exactly_once=self.exactly_once,
             revoke_flush_timeout=self.revoke_flush_timeout,
+            max_poll_interval=self.max_poll_interval,
+            transaction_timeout=self.transaction_timeout,
             offset_resets=self._offset_resets,
         )
 

@@ -91,6 +91,9 @@ __all__ = ("RocksDBStorePartition",)
 
 logger = logging.getLogger(__name__)
 
+# A TTL sweep that takes at least this long (seconds) is logged at INFO level.
+_SLOW_SWEEP_THRESHOLD = 1.0
+
 # Census-size threshold above which the in-memory key list is logged as a
 # future spill-to-disk concern.
 # At ~80 B per held key, this is ~240 MB — large enough to threaten a small
@@ -4995,14 +4998,15 @@ class RocksDBStorePartition(StorePartition):
     # TTL machinery (only used when ``uses_ttl_stamps`` is True).
     # ------------------------------------------------------------------
 
-    def _sweep_deadline(self) -> Optional[float]:
+    def _sweep_deadline(self, started_at: float) -> Optional[float]:
         """
-        The ``time.monotonic()`` value at which the current TTL sweep must stop,
-        or ``None`` when ``max_sweep_duration`` is not set.
+        The ``time.monotonic()`` value at which a TTL sweep that started at
+        ``started_at`` must stop, or ``None`` when ``max_sweep_duration`` is
+        not set.
         """
         if self._max_sweep_duration is None:
             return None
-        return time.monotonic() + self._max_sweep_duration
+        return started_at + self._max_sweep_duration
 
     @staticmethod
     def _sweep_deadline_passed(deadline: Optional[float], visited: int) -> bool:
@@ -5012,6 +5016,39 @@ class RocksDBStorePartition(StorePartition):
         slow enough to use the whole budget on one read.
         """
         return deadline is not None and visited > 0 and time.monotonic() >= deadline
+
+    def _log_sweep(
+        self,
+        action: str,
+        evicted: int,
+        visited: int,
+        started_at: float,
+        stopped_by: str,
+        now_ms: int,
+    ) -> None:
+        """
+        Log the result of one TTL sweep. A sweep that is slow, or that the time
+        budget stopped, is logged at INFO level; the usual fast sweep at DEBUG.
+        """
+        duration = time.monotonic() - started_at
+        notable = (
+            stopped_by == "max_sweep_duration" or duration >= _SLOW_SWEEP_THRESHOLD
+        )
+        if not (evicted or notable):
+            return
+        logger.log(
+            logging.INFO if notable else logging.DEBUG,
+            "TTL sweep %s %d expired entries on partition path=%s "
+            "now_ms=%d budget=%d visited=%d duration=%.2fs stopped_by=%s",
+            action,
+            evicted,
+            self._path,
+            now_ms,
+            self._max_evictions_per_flush,
+            visited,
+            duration,
+            stopped_by,
+        )
 
     def _run_sweep(
         self,
@@ -5074,7 +5111,9 @@ class RocksDBStorePartition(StorePartition):
 
         evicted = 0
         visited = 0
-        deadline = self._sweep_deadline()
+        stopped_by = "none"
+        started_at = time.monotonic()
+        deadline = self._sweep_deadline(started_at)
         iterator: Iterator[tuple[bytes, bytes]] = cast(
             Iterator[tuple[bytes, bytes]],
             index_cf.items(from_key=b"", read_opt=read_opt),
@@ -5084,7 +5123,11 @@ class RocksDBStorePartition(StorePartition):
         # cannot pay more than ``budget`` main-CF point-gets per sweep. Convergent:
         # ghosts shrink each sweep until none remain and cease consuming budget.
         for index_key, _ in iterator:
-            if visited >= budget or self._sweep_deadline_passed(deadline, visited):
+            if visited >= budget:
+                stopped_by = "max_evictions_per_flush"
+                break
+            if self._sweep_deadline_passed(deadline, visited):
+                stopped_by = "max_sweep_duration"
                 break
 
             try:
@@ -5151,15 +5194,7 @@ class RocksDBStorePartition(StorePartition):
                 # index pointer; deleting the key would clobber the fresh write.
                 delete_index_if_not_staged(index_key)
 
-        if evicted:
-            logger.debug(
-                "TTL sweep evicted %d expired entries on partition path=%s "
-                "now_ms=%d budget=%d",
-                evicted,
-                self._path,
-                now_ms,
-                budget,
-            )
+        self._log_sweep("evicted", evicted, visited, started_at, stopped_by, now_ms)
 
     def sweep_expired_into_cache(
         self,
@@ -5224,7 +5259,9 @@ class RocksDBStorePartition(StorePartition):
 
         evicted = 0
         visited = 0
-        deadline = self._sweep_deadline()
+        stopped_by = "none"
+        started_at = time.monotonic()
+        deadline = self._sweep_deadline(started_at)
         iterator: Iterator[tuple[bytes, bytes]] = cast(
             Iterator[tuple[bytes, bytes]],
             index_cf.items(from_key=b"", read_opt=read_opt),
@@ -5232,7 +5269,11 @@ class RocksDBStorePartition(StorePartition):
         # Budget counts every index-entry visit (ghost or genuine), bounding
         # main-CF point-gets to <= budget per sweep (parity with _run_sweep).
         for index_key, _ in iterator:
-            if visited >= budget or self._sweep_deadline_passed(deadline, visited):
+            if visited >= budget:
+                stopped_by = "max_evictions_per_flush"
+                break
+            if self._sweep_deadline_passed(deadline, visited):
+                stopped_by = "max_sweep_duration"
                 break
 
             try:
@@ -5282,15 +5323,7 @@ class RocksDBStorePartition(StorePartition):
                 # deleting the key would clobber the fresh write.
                 delete_index_if_not_staged(index_key)
 
-        if evicted:
-            logger.debug(
-                "TTL sweep tombstoned %d expired entries on partition path=%s "
-                "now_ms=%d budget=%d",
-                evicted,
-                self._path,
-                now_ms,
-                budget,
-            )
+        self._log_sweep("tombstoned", evicted, visited, started_at, stopped_by, now_ms)
 
     def _enforce_format_version(self) -> None:
         """
