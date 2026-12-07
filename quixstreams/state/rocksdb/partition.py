@@ -363,6 +363,9 @@ class RocksDBStorePartition(StorePartition):
         self._open_retry_backoff = self._options.open_retry_backoff
         self._max_evictions_per_flush = self._options.max_evictions_per_flush
         self._max_sweep_duration = self._options.max_sweep_duration
+        # Time limit for the next sweep, set by the transaction from the
+        # checkpoint's time budget. Used when ``max_sweep_duration`` is not set.
+        self._sweep_time_limit: Optional[float] = None
         # Uniform expiry for the pre-existing records of a POPULATED legacy
         # store when TTL is enabled on it. ``None`` lets the triggering
         # ``state.set(..., ttl=...)`` write derive an implicit window from its
@@ -4998,15 +5001,25 @@ class RocksDBStorePartition(StorePartition):
     # TTL machinery (only used when ``uses_ttl_stamps`` is True).
     # ------------------------------------------------------------------
 
-    def _sweep_deadline(self, started_at: float) -> Optional[float]:
+    def set_sweep_time_limit(self, seconds: Optional[float]) -> None:
+        """
+        Set the time limit in seconds for the next TTL sweep. It is the share
+        of the checkpoint's time budget for this partition. An explicit
+        ``max_sweep_duration`` option takes priority over it.
+        """
+        self._sweep_time_limit = seconds
+
+    def _sweep_deadline(self, started_at: float) -> tuple[Optional[float], str]:
         """
         The ``time.monotonic()`` value at which a TTL sweep that started at
-        ``started_at`` must stop, or ``None`` when ``max_sweep_duration`` is
-        not set.
+        ``started_at`` must stop (``None`` for no time limit), and the name of
+        the limit for the sweep log.
         """
-        if self._max_sweep_duration is None:
-            return None
-        return started_at + self._max_sweep_duration
+        if self._max_sweep_duration is not None:
+            return started_at + self._max_sweep_duration, "max_sweep_duration"
+        if self._sweep_time_limit is not None:
+            return started_at + self._sweep_time_limit, "checkpoint_time_budget"
+        return None, ""
 
     @staticmethod
     def _sweep_deadline_passed(deadline: Optional[float], visited: int) -> bool:
@@ -5031,9 +5044,8 @@ class RocksDBStorePartition(StorePartition):
         budget stopped, is logged at INFO level; the usual fast sweep at DEBUG.
         """
         duration = time.monotonic() - started_at
-        notable = (
-            stopped_by == "max_sweep_duration" or duration >= _SLOW_SWEEP_THRESHOLD
-        )
+        out_of_time = stopped_by not in ("none", "max_evictions_per_flush")
+        notable = out_of_time or duration >= _SLOW_SWEEP_THRESHOLD
         if not (evicted or notable):
             return
         logger.log(
@@ -5113,7 +5125,7 @@ class RocksDBStorePartition(StorePartition):
         visited = 0
         stopped_by = "none"
         started_at = time.monotonic()
-        deadline = self._sweep_deadline(started_at)
+        deadline, time_limit_name = self._sweep_deadline(started_at)
         iterator: Iterator[tuple[bytes, bytes]] = cast(
             Iterator[tuple[bytes, bytes]],
             index_cf.items(from_key=b"", read_opt=read_opt),
@@ -5127,7 +5139,7 @@ class RocksDBStorePartition(StorePartition):
                 stopped_by = "max_evictions_per_flush"
                 break
             if self._sweep_deadline_passed(deadline, visited):
-                stopped_by = "max_sweep_duration"
+                stopped_by = time_limit_name
                 break
 
             try:
@@ -5261,7 +5273,7 @@ class RocksDBStorePartition(StorePartition):
         visited = 0
         stopped_by = "none"
         started_at = time.monotonic()
-        deadline = self._sweep_deadline(started_at)
+        deadline, time_limit_name = self._sweep_deadline(started_at)
         iterator: Iterator[tuple[bytes, bytes]] = cast(
             Iterator[tuple[bytes, bytes]],
             index_cf.items(from_key=b"", read_opt=read_opt),
@@ -5273,7 +5285,7 @@ class RocksDBStorePartition(StorePartition):
                 stopped_by = "max_evictions_per_flush"
                 break
             if self._sweep_deadline_passed(deadline, visited):
-                stopped_by = "max_sweep_duration"
+                stopped_by = time_limit_name
                 break
 
             try:

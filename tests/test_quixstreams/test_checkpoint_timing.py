@@ -154,6 +154,80 @@ class TestCheckpointCommitTiming:
         assert _records(caplog, logging.WARNING) == []
 
 
+class TestCheckpointSweepBudget:
+    """
+    Without an explicit ``max_sweep_duration``, the TTL sweeps of one checkpoint
+    share a time budget derived from the timeout that a slow commit can exceed.
+    Each store partition gets a fair share of the time that is left.
+    """
+
+    def _transactions(self, checkpoint, clock, prepare_seconds: list[float]):
+        transactions = []
+        for index, seconds in enumerate(prepare_seconds):
+            tx = MagicMock(spec_set=PartitionTransaction)
+            tx.failed = False
+            tx.changelog_topic_partition = None
+            tx.prepare.side_effect = lambda seconds=seconds, **_: clock.advance(seconds)
+            transactions.append(tx)
+            checkpoint._store_transactions[("stream", index, "default")] = tx
+        return transactions
+
+    def _limits(self, transactions) -> list[float]:
+        return [
+            tx.set_sweep_time_limit.call_args.args[0]
+            if tx.set_sweep_time_limit.called
+            else None
+            for tx in transactions
+        ]
+
+    def test_exactly_once_budget_comes_from_transaction_timeout(self, clock):
+        checkpoint = _checkpoint(
+            exactly_once=True, transaction_timeout=60, max_poll_interval=300
+        )
+        transactions = self._transactions(checkpoint, clock, [0, 0, 0])
+
+        checkpoint.commit()
+
+        # 25% of 60 s = 15 s for the checkpoint. Unused time moves to the
+        # partitions that follow.
+        assert self._limits(transactions) == [5.0, 7.5, 15.0]
+
+    def test_at_least_once_budget_comes_from_max_poll_interval(self, clock):
+        checkpoint = _checkpoint(
+            exactly_once=False, transaction_timeout=60, max_poll_interval=300
+        )
+        transactions = self._transactions(checkpoint, clock, [0, 0, 0])
+
+        checkpoint.commit()
+
+        assert self._limits(transactions) == [25.0, 37.5, 75.0]
+
+    def test_slow_partition_cannot_use_the_share_of_the_others(self, clock):
+        checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
+        # The first partition gets 5 s and (with its changelog writes) uses 6 s.
+        transactions = self._transactions(checkpoint, clock, [6, 1, 0])
+
+        checkpoint.commit()
+
+        assert self._limits(transactions) == [5.0, 4.5, 8.0]
+
+    def test_used_up_budget_gives_zero_not_negative(self, clock):
+        checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
+        transactions = self._transactions(checkpoint, clock, [20, 0])
+
+        checkpoint.commit()
+
+        assert self._limits(transactions) == [7.5, 0.0]
+
+    def test_no_budget_when_the_timeouts_are_unknown(self, clock):
+        checkpoint = _checkpoint(exactly_once=True)
+        transactions = self._transactions(checkpoint, clock, [0, 0])
+
+        checkpoint.commit()
+
+        assert self._limits(transactions) == [None, None]
+
+
 class TestApplicationConfigTimeouts:
     def test_transaction_timeout_default(self):
         app = Application(broker_address="localhost:9092", consumer_group="group")

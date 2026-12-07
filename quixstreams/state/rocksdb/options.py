@@ -133,12 +133,20 @@ class RocksDBOptions(RocksDBOptionsType):
         example a network filesystem) the time for that count has no upper
         bound, and the sweep runs inside the checkpoint commit: a slow sweep
         can exceed ``transaction.timeout.ms`` or ``max.poll.interval.ms``.
-        Set this option to keep the commit time bounded on such storage. The
-        limit applies per store partition, so the total per checkpoint is up
-        to this value times the number of assigned store partitions.
+        Set this option to give the sweep of each store partition a fixed
+        time limit. The limit applies per store partition, so the total per
+        checkpoint is up to this value times the number of assigned store
+        partitions.
+
+        When it is ``None``, the Application limits the sweeps automatically:
+        all store partitions of one checkpoint share a time budget of 25% of
+        ``transaction.timeout.ms`` (with ``processing_guarantee="exactly-once"``)
+        or 25% of ``max.poll.interval.ms`` (otherwise). Each store partition
+        gets an equal share of the time that is left, so one slow partition
+        cannot use the time of the others.
         Must be strictly positive if set; ``<= 0`` raises ``ValueError`` at
         construction. Only meaningful for TTL-enabled stores.
-        Default - ``None`` (no time limit).
+        Default - ``None`` (the automatic budget of the checkpoint).
     :param rate_limit_bytes_per_sec: limit for the write rate of RocksDB
         background work (memtable flushes and compactions), in bytes per
         second. RocksDB decides when a compaction starts, and a compaction

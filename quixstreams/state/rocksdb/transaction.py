@@ -219,6 +219,12 @@ class RocksDBPartitionTransaction(PartitionTransaction[bytes, Any]):
         # teardown — never before the commit barrier, so an aborted
         # prepare leaves the rollback backup intact.
         self._corroborated_this_tx: bool = False
+        # The share of the checkpoint's sweep time budget for this partition,
+        # or ``None`` when the checkpoint set none.
+        self._sweep_time_limit: Optional[float] = None
+
+    def set_sweep_time_limit(self, seconds: float) -> None:
+        self._sweep_time_limit = seconds
 
     # ------------------------------------------------------------------
     # TTL-aware write / read overrides.
@@ -954,6 +960,9 @@ class RocksDBPartitionTransaction(PartitionTransaction[bytes, Any]):
         # hooks explicitly: a failed flip / counter persist must fail
         # the transaction, not leave it reusable.
         try:
+            # Always passed on, also when it is ``None``, so a limit never
+            # carries over from an earlier checkpoint.
+            self._partition.set_sweep_time_limit(self._sweep_time_limit)
             self._persist_counter()
             self._maybe_flip_or_reject(processed_offsets=processed_offsets)
             self._maybe_corroborate_adoption()

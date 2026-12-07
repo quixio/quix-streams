@@ -189,3 +189,70 @@ class TestSweepLogging:
 
         (message,) = _sweep_logs(caplog, logging.INFO)
         assert "stopped_by=max_sweep_duration" in message
+
+
+def _checkpoint_with_limit(partition, offset: int, limit: float) -> None:
+    """A checkpoint that hands the partition a share of the checkpoint budget."""
+    tx = partition.begin()
+    tx.set(key="advance", value="t", prefix=PREFIX, timestamp=5000, ttl=TTL)
+    tx.set_sweep_time_limit(limit)
+    tx.prepare(processed_offsets={"topic": offset})
+    tx.flush(changelog_offset=offset)
+
+
+@pytest.mark.parametrize("tombstones", [True, False], ids=["on-path", "off-path"])
+class TestSweepCheckpointTimeLimit:
+    """
+    ``set_sweep_time_limit()`` gives the sweep the share of the checkpoint
+    budget. It applies when ``max_sweep_duration`` is not set.
+    """
+
+    def test_checkpoint_limit_stops_the_sweep(
+        self, store_partition_factory, tombstones, caplog
+    ):
+        options = _options(ttl_changelog_tombstones=tombstones)
+        with store_partition_factory(options=options) as partition:
+            _seed_expiring_keys(partition)
+            with (
+                caplog.at_level(logging.INFO),
+                patch(
+                    "quixstreams.state.rocksdb.partition.time.monotonic",
+                    _slow_clock(1.0),
+                ),
+            ):
+                _checkpoint_with_limit(partition, 2, limit=3.5)
+
+            assert 0 < _live_keys(partition) - 1 < EXPIRED_KEYS
+        (message,) = _sweep_logs(caplog, logging.INFO)
+        assert "stopped_by=checkpoint_time_budget" in message
+
+    def test_zero_limit_still_makes_progress(self, store_partition_factory, tombstones):
+        options = _options(ttl_changelog_tombstones=tombstones)
+        with store_partition_factory(options=options) as partition:
+            _seed_expiring_keys(partition)
+            _checkpoint_with_limit(partition, 2, limit=0.0)
+
+            assert _live_keys(partition) == EXPIRED_KEYS  # 10 - 1 evicted + "advance"
+
+    def test_explicit_max_sweep_duration_wins(
+        self, store_partition_factory, tombstones
+    ):
+        options = _options(ttl_changelog_tombstones=tombstones, max_sweep_duration=3600)
+        with store_partition_factory(options=options) as partition:
+            _seed_expiring_keys(partition)
+            _checkpoint_with_limit(partition, 2, limit=0.0)
+
+            assert _live_keys(partition) == 1
+
+    def test_limit_does_not_carry_over_to_the_next_checkpoint(
+        self, store_partition_factory, tombstones
+    ):
+        options = _options(ttl_changelog_tombstones=tombstones)
+        with store_partition_factory(options=options) as partition:
+            _seed_expiring_keys(partition)
+            _checkpoint_with_limit(partition, 2, limit=0.0)
+            # A checkpoint that sets no limit (for example a direct use of the
+            # store) sweeps without a time limit.
+            _checkpoint(partition, 3, {"advance": "t"}, timestamp=5000)
+
+            assert _live_keys(partition) == 1

@@ -72,6 +72,12 @@ _SLOW_COMMIT_THRESHOLD = 1.0
 # of "transaction.timeout.ms".
 _TIMEOUT_WARNING_FRACTION = 0.5
 
+# Fraction of "transaction.timeout.ms" (exactly-once) or "max.poll.interval.ms"
+# (at-least-once) that all store partitions of one checkpoint can use together
+# to remove expired entries. The rest of the commit (changelog produce, producer
+# flush, offsets commit) needs the remaining time.
+_SWEEP_BUDGET_FRACTION = 0.25
+
 
 class _PhaseTimer:
     """
@@ -216,8 +222,9 @@ class Checkpoint(BaseCheckpoint):
         # -1.0 is librdkafka "infinite", preserving the pre-existing behavior for
         # any caller that omits it; the Application always supplies it.
         self._revoke_flush_timeout = revoke_flush_timeout
-        # "max.poll.interval.ms" and "transaction.timeout.ms" in seconds, used
-        # only to warn when a commit gets close to them. None disables the warning.
+        # "max.poll.interval.ms" and "transaction.timeout.ms" in seconds. They
+        # give the time budget for the TTL sweeps of a commit, and the warning
+        # when a commit gets close to them. None disables both.
         self._max_poll_interval = max_poll_interval
         self._transaction_timeout = transaction_timeout
         # Shared with ProcessingContext so aborted checkpoints retain resets.
@@ -307,6 +314,21 @@ class Checkpoint(BaseCheckpoint):
             self._commit(revoking=revoking, timer=timer)
         finally:
             self._log_commit_timing(timer)
+
+    def _sweep_budget(self) -> Optional[float]:
+        """
+        The time in seconds that the store partitions of this checkpoint can
+        use together to remove expired entries, or ``None`` when the timeouts
+        are not known (direct ``Checkpoint`` construction).
+
+        With exactly-once the Kafka transaction is open during the commit, so
+        ``transaction.timeout.ms`` is the limit to stay below. Otherwise it is
+        ``max.poll.interval.ms``.
+        """
+        timeout = (
+            self._transaction_timeout if self._exactly_once else self._max_poll_interval
+        )
+        return timeout * _SWEEP_BUDGET_FRACTION if timeout is not None else None
 
     def _log_commit_timing(self, timer: _PhaseTimer) -> None:
         """
@@ -403,6 +425,11 @@ class Checkpoint(BaseCheckpoint):
         timer.mark("sinks")
 
         # Step 2. Produce the changelogs
+        sweep_budget = self._sweep_budget()
+        sweep_deadline = (
+            time.monotonic() + sweep_budget if sweep_budget is not None else None
+        )
+        transactions_left = len(self._store_transactions)
         for (
             stream_id,
             partition,
@@ -421,6 +448,13 @@ class Checkpoint(BaseCheckpoint):
                     f'Detected a failed transaction for store "{store_name}", '
                     f"the checkpoint is aborted"
                 )
+            if sweep_deadline is not None:
+                # A fair share of the time that is left: a slow partition cannot
+                # use the time of the others, and unused time moves to the
+                # partitions that follow.
+                time_left = max(0.0, sweep_deadline - time.monotonic())
+                transaction.set_sweep_time_limit(time_left / transactions_left)
+            transactions_left -= 1
             transaction.prepare(processed_offsets=processed_offsets)
 
         timer.mark("state_prepare")

@@ -653,7 +653,7 @@ Each flush removes expired entries from every store partition. Two options limit
 | Option | Default | Limits |
 |---|---|---|
 | `max_evictions_per_flush` | `150_000` | The number of expiry-index entries one store partition visits per flush |
-| `max_sweep_duration` | `None` (no limit) | The time in seconds one store partition can use for the sweep per flush |
+| `max_sweep_duration` | `None` (automatic) | The time in seconds one store partition can use for the sweep per flush |
 
 The sweep stops when it reaches one of the limits. The next flush continues from there. Reads stay correct in the meantime: an expired entry is never returned, even if it is still on disk.
 
@@ -673,7 +673,18 @@ app = Application(
 
 Larger values increase the time spent inside each `flush()` call. Both limits apply per store partition, so the work of one checkpoint is up to the limit times the number of store partitions assigned to the process.
 
-The count budget assumes fast local storage: 150,000 evictions take about one second on a local disk. Each eviction reads one record from disk, so on slow storage the same count can take much longer. Set `max_sweep_duration` to bound the time instead:
+The count budget assumes fast local storage: 150,000 evictions take about one second on a local disk. Each eviction reads one record from disk, so on slow storage the same count can take much longer. For that reason the sweeps also have a time budget.
+
+By default the budget is automatic. All store partitions of one checkpoint share 25% of the timeout that a slow commit can exceed:
+
+| Processing guarantee | Timeout | Sweep budget per checkpoint with default settings |
+|---|---|---|
+| `exactly-once` | `transaction.timeout.ms` (default 60 s) | 15 s |
+| `at-least-once` | `max.poll.interval.ms` (default 300 s) | 75 s |
+
+Each store partition gets an equal share of the time that is left. One slow partition therefore cannot use the time of the others, and the time that a fast partition does not use moves to the partitions that follow. If you increase one of the timeouts, the budget grows with it.
+
+To give each store partition a fixed limit instead, set `max_sweep_duration`:
 
 ```python
 app = Application(
@@ -686,7 +697,7 @@ A sweep always handles at least one expired entry, so expiry cannot stop complet
 
 #### What the logs show
 
-- `TTL sweep tombstoned N expired entries ... visited=N duration=1.25s stopped_by=...` - one line per store partition and sweep. It is logged at `INFO` level when the sweep takes one second or more, or when `max_sweep_duration` stopped it. Other sweeps are logged at `DEBUG` level (set `QUIXSTREAMS_STATE_LOG_LEVEL=DEBUG`). `stopped_by` is `none`, `max_evictions_per_flush` or `max_sweep_duration`.
+- `TTL sweep tombstoned N expired entries ... visited=N duration=1.25s stopped_by=...` - one line per store partition and sweep. It is logged at `INFO` level when the sweep takes one second or more, or when a time limit stopped it. Other sweeps are logged at `DEBUG` level (set `QUIXSTREAMS_STATE_LOG_LEVEL=DEBUG`). `stopped_by` is `none`, `max_evictions_per_flush`, `max_sweep_duration` or `checkpoint_time_budget` (the automatic budget).
 - `Checkpoint: commit took 3.20s (sinks=0.00s, state_prepare=2.90s, producer_flush=0.10s, offsets_commit=0.15s, state_flush=0.05s)` - logged at `INFO` level when a commit takes one second or more. The sweep and the changelog writes are in `state_prepare`.
 - A `WARNING` when a commit takes more than half of `max.poll.interval.ms`, or when the Kafka transaction was open for more than half of `transaction.timeout.ms` (exactly-once only).
 
@@ -717,7 +728,8 @@ app = Application(
     # Give a slow commit more time before the broker fences the producer
     producer_extra_config={"transaction.timeout.ms": 300000},
     rocksdb_options=RocksDBOptions(
-        # Bound the time of the TTL sweep per store partition and flush
+        # Optional: a fixed time limit for the TTL sweep per store partition
+        # and flush. Without it, the sweeps share 25% of the timeout above.
         max_sweep_duration=2.0,
         # Limit the write rate of RocksDB flushes and compactions,
         # in bytes per second per store partition
