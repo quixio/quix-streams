@@ -393,7 +393,7 @@ app = Application(
 - **Optional, default `None`.** The migration runs automatically on the first `ttl=` write whether or not this option is set. Without it, the framework derives the expiry window from the triggering write's own `ttl=` and emits a one-time `[WARNING]` naming the value. Set this option to choose a different uniform expiry window for the legacy cohort.
 - **Activation gate.** Setting the option alone does nothing. The backfill only runs when your code actually calls `state.set(..., ttl=...)`. If your code has no TTL writes, the option is inert and the store stays legacy.
 - **One-time and durable.** The backfill runs exactly once. The re-stamped values and a migration-done marker are written to the changelog, so the migration survives any restart or full cold restore (complete rebuild from the changelog). Once the store has flipped into TTL mode it will not backfill again, and you can remove `legacy_records_ttl` from your config on the next deploy.
-- **Bounded memory.** The backfill runs in chunks of `RocksDBOptions(legacy_backfill_chunk_size=10_000)` (default 10,000 records). A multi-million-record store migrates without running out of memory. Processing pauses for the duration of the one-time backfill.
+- **Bounded memory.** The backfill runs in chunks of `RocksDBOptions(legacy_backfill_chunk_size=150_000)` (default 150,000 records). A multi-million-record store migrates without running out of memory. Processing pauses for the duration of the one-time backfill.
 - **Migration only.** `legacy_records_ttl` only affects pre-existing un-stamped records. New writes still get their expiry from the `ttl=` argument on each `state.set()` call. A write with no `ttl=` argument is still never-expires, regardless of this option.
 
 #### Decision table at the first TTL write
@@ -543,7 +543,7 @@ Two rules follow from this:
 
 - **Expiry is event-time only in live processing.** A pipeline replaying old Kafka offsets sees entries expire relative to the timestamps in the data, not relative to today's date. During a **rebuild from the changelog** (cold restore), entries whose expiry has already passed by real-world clock at the moment the rebuild runs are not restored — even if the pipeline's event-time clock has not yet advanced past them. This is intentional: a purely event-time recovery filter would restore all uniformly-expiry-stamped records regardless of how much real time has elapsed since the store was written. After the rebuild, live processing is event-time only as normal. See [Reference clock — when do migrated records expire?](#reference-clock-when-do-migrated-records-expire) above for details on how the drop filter works during replay.
 - **Reads are always consistent.** Once an entry's event-time expiry has passed relative to the current record's timestamp, `state.get()` returns `None` — even if the entry has not yet been physically deleted from disk. You will never read a stale expired value.
-- **Physical eviction is approximate.** Expired entries are swept inside each `flush()`, capped at 10,000 evictions per flush by default. Each eviction also writes a tombstone to the store's changelog topic, so under the default `compact` policy the changelog physically shrinks in step with the local store. On a high-throughput partition, physical deletion can lag behind logical expiry — both local disk and changelog storage are bounded by the sweep budget. Space is eventually reclaimed; reads remain correct in the meantime.
+- **Physical eviction is approximate.** Expired entries are swept inside each `flush()`, capped at 150,000 evictions per store partition per flush by default. Each eviction also writes a tombstone to the store's changelog topic, so under the default `compact` policy the changelog physically shrinks in step with the local store. On a high-throughput partition, physical deletion can lag behind logical expiry — both local disk and changelog storage are bounded by the sweep budget. Space is eventually reclaimed; reads remain correct in the meantime.
 - **No TTL on windowed stores.** Windowed aggregations manage their own retention via `grace_ms`. Passing `ttl=` to `state.set()` inside a windowed aggregation has no effect.
 - **No per-store or per-callback default TTL.** There is no `ttl=` argument on `.apply()`, `.update()`, `.filter()`, or `register_store()`. Pass `ttl=` on each `state.set()` call where you want expiry.
 - **Overwriting a key without `ttl=` on a TTL-enabled store makes it permanent.** Calling `state.set(k, v)` (no `ttl`) after a prior `state.set(k, v, ttl=...)` removes the expiry from that key. This is intentional: it gives you three primitives — expire, make permanent, delete.
@@ -576,7 +576,7 @@ The migration emits a small set of one-time `INFO` lines you can watch (or grep)
 [INFO] Backfilled <N> legacy records and flipped state store partition into TTL mode path=<...>
 ```
 
-The backfill runs once, before new messages are processed, in chunks of `legacy_backfill_chunk_size` (default 10,000) — memory stays flat regardless of store size. Every chunk is confirmed on the changelog before the local commit, so a crash at any point is safe to resume.
+The backfill runs once, before new messages are processed, in chunks of `legacy_backfill_chunk_size` (default 150,000) — memory stays flat regardless of store size. Every chunk is confirmed on the changelog before the local commit, so a crash at any point is safe to resume.
 
 **Cold restore of an already-migrated store** — the first stamped record replayed from the changelog flips the partition:
 
@@ -708,6 +708,85 @@ A sweep always handles at least one entry of the expiry index, so expiry cannot 
 - `TTL sweep tombstoned N expired entries ... visited=N duration=1.25s stopped_by=...` - one line per store partition and sweep. It is logged at `INFO` level when the sweep takes one second or more, or when a time limit stopped it. Other sweeps are logged at `DEBUG` level (set `QUIXSTREAMS_STATE_LOG_LEVEL=DEBUG`). `stopped_by` is `none`, `max_evictions_per_flush`, `max_sweep_duration` or `checkpoint_time_budget` (the automatic budget).
 - `Checkpoint: commit took 3.20s (sinks=0.00s, state_prepare=2.90s, producer_flush=0.10s, offsets_commit=0.15s, state_flush=0.05s)` - logged at `INFO` level when a commit takes one second or more. The sweep and the changelog writes are in `state_prepare`. With `ttl_changelog_tombstones=False` the sweep is in `state_flush`.
 - A `WARNING` when a commit takes more than half of `max.poll.interval.ms`, or when the Kafka transaction was open for more than half of `transaction.timeout.ms` (exactly-once only).
+
+
+### Slow or shared state storage
+
+Quix Streams reads and writes the state directory during processing and at every checkpoint. The design assumes fast storage that one application replica owns, for example a local SSD or a block volume per replica. The changelog topics can rebuild the state, so this storage does not have to be durable.
+
+A network filesystem (NFS, Amazon EFS, Azure Files) or a volume with a throughput limit works, but it needs care. When the storage is slow:
+
+1. State reads in your callbacks and in the TTL sweep become slow.
+2. The sweep and the changelog writes run inside the checkpoint commit. During a commit the consumer does not poll, and with `processing_guarantee="exactly-once"` the Kafka transaction is open.
+3. A commit longer than `transaction.timeout.ms` (default 60 seconds) makes the broker abort the transaction and fence the producer. The checkpoint commit then fails with `KafkaProducerFencedError`, which names these causes, and the application stops.
+4. A commit longer than `max.poll.interval.ms` (default 300 seconds) makes the consumer leave the group, and a rebalance starts.
+5. On each rebalance, every replica closes and reopens its stores. If the previous owner of a partition is still in a slow commit, the new owner cannot take the RocksDB `LOCK` file of that store. After `open_max_retries` attempts the application stops with `RocksDBLockError`. Other errors on the `LOCK` file, for example a missing permission, keep the original RocksDB error.
+
+RocksDB also runs compactions in the background. A delete is a new write for RocksDB; only a compaction frees the space, and a compaction reads and rewrites full files. RocksDB decides when a compaction starts, so the I/O can come some time after the writes or the expiry that caused it.
+
+If you cannot move the state to faster storage, these settings reduce the risk:
+
+```python
+from quixstreams import Application
+from quixstreams.state.rocksdb.options import RocksDBOptions
+
+app = Application(
+    broker_address="localhost:9092",
+    processing_guarantee="exactly-once",
+    # Give a slow commit more time before the broker fences the producer
+    producer_extra_config={"transaction.timeout.ms": 300000},
+    rocksdb_options=RocksDBOptions(
+        # Optional: a fixed time limit for the TTL sweep per store partition
+        # and flush. Without it, the sweeps share 25% of the timeout above.
+        max_sweep_duration=2.0,
+        # Limit concurrent RocksDB background jobs per store partition
+        max_background_jobs=1,
+        # Wait longer for the previous owner to release a store
+        open_max_retries=30,
+    ),
+)
+```
+
+Notes:
+
+- `max_background_jobs` and `rate_limit_bytes_per_sec` apply per store partition, because each store partition is a separate RocksDB database.
+- `rate_limit_bytes_per_sec` limits how fast RocksDB writes its files in flushes and compactions. It does not limit the reads and writes of your application. Use it with care: when a store closes (on a rebalance or at shutdown), RocksDB first writes the data that is still in memory to disk, and the rate limit also applies to that write. In our measurement with a limit of 1 MiB per second, closing a store with 20 MB of data that does not compress took 20 seconds, and data that compresses well took much less. During that time the store stays locked for the next owner. Do not set the limit much lower than `write_buffer_size` (default 64 MB) divided by the time you accept for one close. When a rate limit is set, RocksDB also sets `bytes_per_sync` to 1 MB.
+- During a rebalance, the total time to open all stores is limited to half of `max.poll.interval.ms`. A larger `open_max_retries` cannot extend that limit.
+- For RocksDB settings that `RocksDBOptions` does not expose, pass `rocksdict_options_callback`. It receives the `rocksdict.Options` object after all other settings are applied:
+
+```python
+RocksDBOptions(
+    rocksdict_options_callback=lambda opts: opts.set_level_zero_file_num_compaction_trigger(8),
+)
+```
+
+
+### Backfills and TTL
+
+The expiry of an entry is the timestamp of the record plus the `ttl`. The clock is the highest record timestamp that the partition has seen, not the wall clock. This has two effects for a backfill or a replay of a large volume of data.
+
+**The expiry load repeats the input load one `ttl` later.** If you write 10 million keys in two hours with `ttl=timedelta(days=7)`, the same 10 million keys expire in a two-hour period seven days later (in event time). For each expired key, the store reads the expiry index and the record, deletes both, and writes one tombstone to the changelog. RocksDB compactions follow. If a new backfill runs at the same time, the two loads add up.
+
+To reduce the peak:
+
+- Plan a backfill so that it does not run when the entries of an earlier backfill expire.
+- Add a random part to the `ttl`, so the entries of one backfill expire over a longer period. The trade-off is that some entries live longer than the base `ttl`:
+
+    ```python
+    import random
+    from datetime import timedelta
+
+    def dedup(value, key, timestamp, headers, state):
+        if state.exists("seen"):
+            return False
+        jitter = timedelta(seconds=random.randint(0, 24 * 3600))
+        state.set("seen", True, ttl=timedelta(days=7) + jitter)
+        return True
+    ```
+
+- Limit the sweep with `max_sweep_duration` or a lower `max_evictions_per_flush` (see [Tuning sweep budget](#tuning-sweep-budget)). The store then removes the expired entries over more checkpoints.
+
+**A record that is older than the `ttl` is expired when it is written.** If the record timestamp plus the `ttl` is not later than the partition clock, `state.get()` returns `None` for the entry immediately, so a dedup filter does not catch a later duplicate of it. The entry is still written to the store and to the changelog, and the next checkpoint deletes it again. A backfill with old timestamps therefore costs about twice the I/O and gives no dedup for those records. Use a `ttl` that covers the age of the oldest records you replay, or set the timestamps of the backfill with a [timestamp extractor](../windowing.md#extracting-timestamps-from-messages).
 
 
 ### Changelog topic configuration
