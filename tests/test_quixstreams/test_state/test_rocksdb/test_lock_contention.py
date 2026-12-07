@@ -9,16 +9,20 @@ See docs/rocksdb-lock-contention-analysis.md:
 import logging
 import time
 from threading import Event
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock, call, patch
 
 import pytest
+from rocksdict import Rdict
 
 from quixstreams.state.rocksdb import (
     OpenDeadline,
     RocksDBOptions,
     RocksDBStorePartition,
 )
-from quixstreams.state.rocksdb.exceptions import RocksDBOpenAborted
+from quixstreams.state.rocksdb.exceptions import (
+    RocksDBLockError,
+    RocksDBOpenAborted,
+)
 
 
 class TestRocksDBFastShutdown:
@@ -435,3 +439,75 @@ class TestOpenDeadlineWiring:
             assert partition._open_deadline is deadline
         finally:
             store.revoke_partition(0)
+
+
+class TestRocksDBLockError:
+    """
+    A store that stays locked must fail with an error that says what the lock
+    means and which options control the wait, not with a bare RocksDB IO error.
+    """
+
+    def _assert_actionable(self, exc: Exception, path: str):
+        assert isinstance(exc, RocksDBLockError)
+        message = str(exc)
+        assert path in message
+        assert "another process" in message
+        assert "open_max_retries" in message
+        assert "open_retry_backoff" in message
+        # The RocksDB error stays visible, in the message and as the cause.
+        assert "lock" in str(exc.__cause__).lower()
+        assert str(exc.__cause__) in message
+
+    def test_retries_exhausted_raises_lock_error(self, tmp_path):
+        path = (tmp_path / "db").as_posix()
+        holder = RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+        try:
+            with pytest.raises(RocksDBLockError) as exc_info:
+                RocksDBStorePartition(
+                    path,
+                    options=RocksDBOptions(open_max_retries=2, open_retry_backoff=0.01),
+                )
+        finally:
+            holder.close()
+
+        self._assert_actionable(exc_info.value, path)
+        assert "open_max_retries=2" in str(exc_info.value)
+
+    def test_no_retries_raises_lock_error(self, tmp_path):
+        path = (tmp_path / "db").as_posix()
+        holder = RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+        try:
+            with pytest.raises(RocksDBLockError) as exc_info:
+                RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+        finally:
+            holder.close()
+
+        self._assert_actionable(exc_info.value, path)
+
+    def test_open_budget_exhausted_raises_lock_error(self, tmp_path):
+        path = (tmp_path / "db").as_posix()
+        holder = RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+        deadline = OpenDeadline()
+        deadline.arm(0.05)
+        try:
+            with pytest.raises(RocksDBLockError) as exc_info:
+                RocksDBStorePartition(
+                    path,
+                    options=RocksDBOptions(open_max_retries=100, open_retry_backoff=5),
+                    open_deadline=deadline,
+                )
+        finally:
+            holder.close()
+
+        self._assert_actionable(exc_info.value, path)
+        assert "max.poll.interval.ms" in str(exc_info.value)
+
+    def test_other_io_errors_are_not_reported_as_lock(self, tmp_path):
+        """An IO error is retried like a lock, but it is not described as one."""
+        path = (tmp_path / "db").as_posix()
+        err = Exception("IO error: No space left on device")
+        with patch.object(Rdict, "__init__", side_effect=err):
+            with pytest.raises(Exception) as exc_info:
+                RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+
+        assert exc_info.value is err
