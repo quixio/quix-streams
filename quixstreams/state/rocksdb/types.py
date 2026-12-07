@@ -26,6 +26,7 @@ class RocksDBOptionsType(Protocol):
     use_fsync: bool
     on_corrupted_recreate: bool
     max_evictions_per_flush: int
+    max_sweep_duration: Optional[float]
     legacy_records_ttl: Optional[timedelta]
     legacy_backfill_chunk_size: int
     ttl_changelog_tombstones: bool

@@ -1,0 +1,122 @@
+"""
+Time budget for the TTL sweep (``RocksDBOptions.max_sweep_duration``).
+
+``max_evictions_per_flush`` bounds the sweep by count only. On slow storage
+each index visit costs a point-get of unknown duration, so the time one sweep
+takes has no upper bound, and the sweep runs inside the checkpoint commit.
+``max_sweep_duration`` stops the sweep when the time is used; the remaining
+expired entries are evicted by the next checkpoints.
+"""
+
+import itertools
+from datetime import timedelta
+from unittest.mock import patch
+
+import pytest
+
+from quixstreams.state.rocksdb import RocksDBOptions
+
+TTL = timedelta(milliseconds=100)
+PREFIX = b"pfx"
+EXPIRED_KEYS = 10
+
+
+def _options(**kwargs) -> RocksDBOptions:
+    return RocksDBOptions(open_max_retries=0, open_retry_backoff=3.0, **kwargs)
+
+
+def _checkpoint(partition, offset: int, writes: dict, timestamp: int) -> None:
+    tx = partition.begin()
+    for key, value in writes.items():
+        tx.set(key=key, value=value, prefix=PREFIX, timestamp=timestamp, ttl=TTL)
+    tx.prepare(processed_offsets={"topic": offset})
+    tx.flush(changelog_offset=offset)
+
+
+def _seed_expiring_keys(partition) -> None:
+    """Flip into TTL mode and write EXPIRED_KEYS keys that expire at 1100."""
+    _checkpoint(
+        partition, 1, {f"k{i}": "v" for i in range(EXPIRED_KEYS)}, timestamp=1000
+    )
+
+
+def _live_keys(partition) -> int:
+    main_cf = partition.get_or_create_column_family("default")
+    return sum(1 for _ in main_cf.items())
+
+
+def _slow_clock(seconds_per_call: float):
+    """A monotonic clock that advances by a fixed step on every read."""
+    counter = itertools.count()
+    return lambda: next(counter) * seconds_per_call
+
+
+class TestMaxSweepDurationValidation:
+    def test_default_is_unlimited(self):
+        assert RocksDBOptions().max_sweep_duration is None
+
+    def test_positive_accepted(self):
+        assert RocksDBOptions(max_sweep_duration=0.5).max_sweep_duration == 0.5
+
+    @pytest.mark.parametrize("value", [0, -1, -0.5])
+    def test_non_positive_raises(self, value):
+        with pytest.raises(ValueError, match="max_sweep_duration"):
+            RocksDBOptions(max_sweep_duration=value)
+
+
+@pytest.mark.parametrize("tombstones", [True, False], ids=["on-path", "off-path"])
+class TestSweepTimeBudget:
+    def test_no_budget_evicts_everything(self, store_partition_factory, tombstones):
+        options = _options(ttl_changelog_tombstones=tombstones)
+        with store_partition_factory(options=options) as partition:
+            _seed_expiring_keys(partition)
+            with patch(
+                "quixstreams.state.rocksdb.partition.time.monotonic",
+                _slow_clock(1.0),
+            ):
+                _checkpoint(partition, 2, {"advance": "t"}, timestamp=5000)
+
+            assert _live_keys(partition) == 1
+
+    def test_sweep_stops_when_budget_is_used_and_resumes(
+        self, store_partition_factory, tombstones
+    ):
+        options = _options(ttl_changelog_tombstones=tombstones, max_sweep_duration=3.5)
+        with store_partition_factory(options=options) as partition:
+            _seed_expiring_keys(partition)
+
+            # Each clock read is 1 s, so a 3.5 s budget allows a few visits only.
+            with patch(
+                "quixstreams.state.rocksdb.partition.time.monotonic",
+                _slow_clock(1.0),
+            ):
+                _checkpoint(partition, 2, {"advance": "t"}, timestamp=5000)
+            after_first = _live_keys(partition) - 1  # minus the "advance" key
+            assert 0 < after_first < EXPIRED_KEYS
+
+            # The next checkpoints continue where the sweep stopped.
+            for offset in range(3, 3 + EXPIRED_KEYS):
+                with patch(
+                    "quixstreams.state.rocksdb.partition.time.monotonic",
+                    _slow_clock(1.0),
+                ):
+                    _checkpoint(partition, offset, {"advance": "t"}, timestamp=5000)
+            assert _live_keys(partition) == 1
+
+    def test_sweep_always_makes_progress(self, store_partition_factory, tombstones):
+        """
+        A budget smaller than one visit must still evict one entry per sweep.
+        Otherwise a slow disk would stop expiry completely.
+        """
+        options = _options(
+            ttl_changelog_tombstones=tombstones, max_sweep_duration=0.001
+        )
+        with store_partition_factory(options=options) as partition:
+            _seed_expiring_keys(partition)
+            with patch(
+                "quixstreams.state.rocksdb.partition.time.monotonic",
+                _slow_clock(60.0),
+            ):
+                _checkpoint(partition, 2, {"advance": "t"}, timestamp=5000)
+
+            assert _live_keys(partition) == EXPIRED_KEYS  # 10 - 1 evicted + "advance"

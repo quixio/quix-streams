@@ -122,6 +122,23 @@ class RocksDBOptions(RocksDBOptionsType):
         ``max.poll.interval.ms``. The original ``10_000`` sustained only ~300
         evictions/s once checkpoints grew, which loses the race against expiry
         and lets the store grow without bound.
+    :param max_sweep_duration: time limit in seconds for the TTL sweep of one
+        store partition during a single ``flush()``. It works next to
+        ``max_evictions_per_flush``: the sweep stops when either limit is
+        reached, and the next flush continues from there. The sweep always
+        handles at least one expired entry, so expiry cannot stall.
+
+        ``max_evictions_per_flush`` bounds the sweep by count, and each entry
+        costs one read from disk. On slow or throughput-limited storage (for
+        example a network filesystem) the time for that count has no upper
+        bound, and the sweep runs inside the checkpoint commit: a slow sweep
+        can exceed ``transaction.timeout.ms`` or ``max.poll.interval.ms``.
+        Set this option to keep the commit time bounded on such storage. The
+        limit applies per store partition, so the total per checkpoint is up
+        to this value times the number of assigned store partitions.
+        Must be strictly positive if set; ``<= 0`` raises ``ValueError`` at
+        construction. Only meaningful for TTL-enabled stores.
+        Default - ``None`` (no time limit).
     :param legacy_records_ttl: expiry for pre-existing records when enabling
         TTL on a **populated** legacy store that already holds un-stamped
         records. When ``None`` (the default), the migration still completes:
@@ -230,6 +247,7 @@ class RocksDBOptions(RocksDBOptionsType):
     use_fsync: bool = True
     on_corrupted_recreate: bool = True
     max_evictions_per_flush: int = 150_000
+    max_sweep_duration: Optional[float] = None
     legacy_records_ttl: Optional[timedelta] = None
     legacy_backfill_chunk_size: int = 150_000
     ttl_changelog_tombstones: bool = True
@@ -279,6 +297,11 @@ class RocksDBOptions(RocksDBOptionsType):
             raise ValueError(
                 "max_evictions_per_flush must be a strictly positive int, "
                 f"got {self.max_evictions_per_flush!r}"
+            )
+        if self.max_sweep_duration is not None and self.max_sweep_duration <= 0:
+            raise ValueError(
+                "max_sweep_duration must be a strictly positive number of "
+                f"seconds or None, got {self.max_sweep_duration!r}"
             )
         if self.ttl_rollback and self.ttl_force_flip:
             # Contradictory levers: one reverts a store to legacy, the other

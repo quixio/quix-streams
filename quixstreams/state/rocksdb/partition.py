@@ -358,6 +358,7 @@ class RocksDBStorePartition(StorePartition):
         self._open_max_retries = self._options.open_max_retries
         self._open_retry_backoff = self._options.open_retry_backoff
         self._max_evictions_per_flush = self._options.max_evictions_per_flush
+        self._max_sweep_duration = self._options.max_sweep_duration
         # Uniform expiry for the pre-existing records of a POPULATED legacy
         # store when TTL is enabled on it. ``None`` lets the triggering
         # ``state.set(..., ttl=...)`` write derive an implicit window from its
@@ -4993,6 +4994,24 @@ class RocksDBStorePartition(StorePartition):
     # TTL machinery (only used when ``uses_ttl_stamps`` is True).
     # ------------------------------------------------------------------
 
+    def _sweep_deadline(self) -> Optional[float]:
+        """
+        The ``time.monotonic()`` value at which the current TTL sweep must stop,
+        or ``None`` when ``max_sweep_duration`` is not set.
+        """
+        if self._max_sweep_duration is None:
+            return None
+        return time.monotonic() + self._max_sweep_duration
+
+    @staticmethod
+    def _sweep_deadline_passed(deadline: Optional[float], visited: int) -> bool:
+        """
+        ``True`` when the sweep used its time budget. The first index entry is
+        exempt: a sweep that never makes progress would stop expiry on a disk
+        slow enough to use the whole budget on one read.
+        """
+        return deadline is not None and visited > 0 and time.monotonic() >= deadline
+
     def _run_sweep(
         self,
         batch: WriteBatch,
@@ -5054,6 +5073,7 @@ class RocksDBStorePartition(StorePartition):
 
         evicted = 0
         visited = 0
+        deadline = self._sweep_deadline()
         iterator: Iterator[tuple[bytes, bytes]] = cast(
             Iterator[tuple[bytes, bytes]],
             index_cf.items(from_key=b"", read_opt=read_opt),
@@ -5063,7 +5083,7 @@ class RocksDBStorePartition(StorePartition):
         # cannot pay more than ``budget`` main-CF point-gets per sweep. Convergent:
         # ghosts shrink each sweep until none remain and cease consuming budget.
         for index_key, _ in iterator:
-            if visited >= budget:
+            if visited >= budget or self._sweep_deadline_passed(deadline, visited):
                 break
 
             try:
@@ -5203,6 +5223,7 @@ class RocksDBStorePartition(StorePartition):
 
         evicted = 0
         visited = 0
+        deadline = self._sweep_deadline()
         iterator: Iterator[tuple[bytes, bytes]] = cast(
             Iterator[tuple[bytes, bytes]],
             index_cf.items(from_key=b"", read_opt=read_opt),
@@ -5210,7 +5231,7 @@ class RocksDBStorePartition(StorePartition):
         # Budget counts every index-entry visit (ghost or genuine), bounding
         # main-CF point-gets to <= budget per sweep (parity with _run_sweep).
         for index_key, _ in iterator:
-            if visited >= budget:
+            if visited >= budget or self._sweep_deadline_passed(deadline, visited):
                 break
 
             try:
