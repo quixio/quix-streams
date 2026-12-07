@@ -73,7 +73,8 @@ class TestOptionsCompatibility:
     def test_new_fields_are_after_the_existing_ones(self):
         """Positional arguments of earlier releases keep their meaning."""
         names = [field.name for field in dataclasses.fields(RocksDBOptions)]
-        assert names[-2:] == [
+        assert names[-3:] == [
             "max_background_jobs",
             "rocksdict_options_callback",
+            "max_sweep_duration",
         ]
