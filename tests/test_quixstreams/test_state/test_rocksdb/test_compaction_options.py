@@ -45,9 +45,11 @@ class TestCompactionOptions:
             {"rate_limit_bytes_per_sec": -1},
             {"max_background_jobs": 0},
             {"max_background_jobs": -1},
+            {"rate_limit_bytes_per_sec": 1.5},
+            {"max_background_jobs": 2.0},
         ],
     )
-    def test_non_positive_values_raise(self, kwargs):
+    def test_values_that_are_not_positive_ints_raise(self, kwargs):
         with pytest.raises(ValueError, match=next(iter(kwargs))):
             RocksDBOptions(**kwargs)
 

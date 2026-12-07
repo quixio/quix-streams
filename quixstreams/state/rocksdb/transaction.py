@@ -222,13 +222,23 @@ class RocksDBPartitionTransaction(PartitionTransaction[bytes, Any]):
         # The share of the checkpoint's sweep time budget for this partition,
         # or ``None`` when the checkpoint set none.
         self._sweep_time_limit: Optional[float] = None
+        self._sweep_time_limit_forced = False
 
-    def set_sweep_time_limit(self, seconds: float) -> None:
+    def set_sweep_time_limit(self, seconds: float, force: bool = False) -> None:
         self._sweep_time_limit = seconds
+        self._sweep_time_limit_forced = force
         # Also pass it on now: with ``ttl_changelog_tombstones=False`` the
         # sweep runs at flush time, and the checkpoint sets the limit again
         # after ``prepare()``.
-        self._partition.set_sweep_time_limit(seconds)
+        self._partition.set_sweep_time_limit(seconds, force)
+
+    @property
+    def sweep_phase(self) -> Optional[str]:
+        partition = self._partition
+        if not partition.uses_ttl_stamps or self._update_cache.is_empty():
+            # No expiry index, or a read-only transaction: no sweep runs.
+            return None
+        return "prepare" if partition.ttl_changelog_tombstones else "flush"
 
     # ------------------------------------------------------------------
     # TTL-aware write / read overrides.
@@ -966,7 +976,9 @@ class RocksDBPartitionTransaction(PartitionTransaction[bytes, Any]):
         try:
             # Always passed on, also when it is ``None``, so a limit never
             # carries over from an earlier checkpoint.
-            self._partition.set_sweep_time_limit(self._sweep_time_limit)
+            self._partition.set_sweep_time_limit(
+                self._sweep_time_limit, self._sweep_time_limit_forced
+            )
             self._persist_counter()
             self._maybe_flip_or_reject(processed_offsets=processed_offsets)
             self._maybe_corroborate_adoption()

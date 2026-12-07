@@ -453,7 +453,7 @@ class TestRocksDBLockError:
         assert isinstance(exc, RocksDBLockError)
         message = str(exc)
         assert path in message
-        assert "another process" in message
+        assert "still held" in message
         assert "open_max_retries" in message
         assert "open_retry_backoff" in message
         # The RocksDB error stays visible, in the message and as the cause.
@@ -529,6 +529,30 @@ class TestRocksDBLockError:
                 RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
 
         assert exc_info.value is err
+
+    @pytest.mark.parametrize(
+        "reason, is_contention",
+        [
+            ("While lock file: {path}/LOCK: Resource temporarily unavailable", True),
+            ("While lock file: {path}/LOCK: No locks available", False),
+            ("while open a file for lock: {path}/LOCK: Permission denied", False),
+            ("while open a file for lock: {path}/LOCK: Read-only file system", False),
+        ],
+    )
+    def test_only_a_held_lock_is_reported_as_lock(
+        self, tmp_path, reason, is_contention
+    ):
+        """
+        Other errors on the LOCK file are not contention: waiting longer does
+        not fix a missing permission or a file system without lock support.
+        """
+        path = (tmp_path / "db").as_posix()
+        err = Exception("IO error: " + reason.format(path=path))
+        with patch.object(Rdict, "__init__", side_effect=err):
+            with pytest.raises(Exception) as exc_info:
+                RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+
+        assert isinstance(exc_info.value, RocksDBLockError) is is_contention
 
     def test_lock_error_stays_a_partition_assignment_error(self, tmp_path):
         """

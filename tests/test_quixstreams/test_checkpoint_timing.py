@@ -68,6 +68,7 @@ def _add_transaction(checkpoint: Checkpoint, clock: FakeClock, prepare_seconds: 
     tx = MagicMock(spec_set=PartitionTransaction)
     tx.failed = False
     tx.changelog_topic_partition = None
+    tx.sweep_phase = "prepare"
     tx.prepare.side_effect = lambda **_: clock.advance(prepare_seconds)
     checkpoint._store_transactions = {("stream", 0, "default"): tx}
     return tx
@@ -135,7 +136,7 @@ class TestCheckpointCommitTiming:
 
     def test_warns_when_transaction_is_close_to_its_timeout(self, clock, caplog):
         checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
-        # The transaction is open since the checkpoint was created.
+        checkpoint.store_offset("topic", 0, 1)
         clock.advance(20)
         _add_transaction(checkpoint, clock, prepare_seconds=15)
 
@@ -146,8 +147,24 @@ class TestCheckpointCommitTiming:
         assert "transaction.timeout.ms" in warning
         assert "35" in warning
 
+    def test_time_before_the_first_message_is_not_transaction_time(self, clock, caplog):
+        """
+        A state recovery can run between the creation of the checkpoint and
+        the first message. The broker starts its timer at the first produce.
+        """
+        checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
+        clock.advance(100)
+        checkpoint.store_offset("topic", 0, 1)
+        _add_transaction(checkpoint, clock, prepare_seconds=1)
+
+        with caplog.at_level(logging.INFO, logger=LOGGER):
+            checkpoint.commit()
+
+        assert _records(caplog, logging.WARNING) == []
+
     def test_no_transaction_warning_without_exactly_once(self, clock, caplog):
         checkpoint = _checkpoint(exactly_once=False, transaction_timeout=60)
+        checkpoint.store_offset("topic", 0, 1)
         clock.advance(20)
         _add_transaction(checkpoint, clock, prepare_seconds=15)
 
@@ -171,12 +188,15 @@ class TestCheckpointSweepBudget:
         ):
             yield
 
-    def _transactions(self, checkpoint, clock, prepare_seconds: list[float]):
+    def _transactions(
+        self, checkpoint, clock, prepare_seconds: list[float], phase="prepare"
+    ):
         transactions = []
         for index, seconds in enumerate(prepare_seconds):
             tx = MagicMock(spec_set=PartitionTransaction)
             tx.failed = False
             tx.changelog_topic_partition = None
+            tx.sweep_phase = phase
             tx.prepare.side_effect = lambda seconds=seconds, **_: clock.advance(seconds)
             transactions.append(tx)
             checkpoint._store_transactions[("stream", index, "default")] = tx
@@ -259,13 +279,13 @@ class TestCheckpointSweepBudget:
 
         assert order == [0, 1, 2, 0, 1, 2]
 
-    def test_flush_time_sweeps_share_what_is_left_of_the_same_budget(self, clock):
+    def test_flush_time_sweeps_share_a_budget(self, clock):
         """
         With ``ttl_changelog_tombstones=False`` a store sweeps at flush time.
-        Those sweeps must share the budget too, not get one full share each.
+        Those sweeps must share a budget too, not get one full share each.
         """
         checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
-        transactions = self._transactions(checkpoint, clock, [0, 0, 0])
+        transactions = self._transactions(checkpoint, clock, [0, 0, 0], phase="flush")
         for tx, seconds in zip(transactions, [2, 1, 0]):
             tx.flush.side_effect = lambda seconds=seconds, **_: clock.advance(seconds)
 
@@ -273,13 +293,34 @@ class TestCheckpointSweepBudget:
 
         assert self._limits(transactions, call=1) == [5.0, 6.5, 12.0]
 
-    def test_flush_time_share_is_zero_when_the_budget_is_used(self, clock):
+    def test_flush_time_budget_starts_at_the_flush_step(self, clock):
+        """
+        The changelog produce and the producer flush come before the state
+        flush. Their time must not leave the flush-time sweeps with nothing.
+        """
         checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
-        transactions = self._transactions(checkpoint, clock, [10, 10])
+        transactions = self._transactions(checkpoint, clock, [10, 10], phase="flush")
+        checkpoint._producer.flush.side_effect = lambda **_: clock.advance(16) or 0
 
         checkpoint.commit()
 
-        assert self._limits(transactions, call=1) == [0.0, 0.0]
+        assert self._limits(transactions, call=1) == [7.5, 15.0]
+
+    def test_only_transactions_that_sweep_take_a_share(self, clock):
+        """
+        A store without TTL, or a transaction that only read state, removes no
+        expired entries. It must not take time from the stores that do.
+        """
+        checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
+        transactions = self._transactions(checkpoint, clock, [0, 0, 0, 0])
+        for tx in transactions[:2]:
+            tx.sweep_phase = None
+        transactions[2].sweep_phase = "flush"
+
+        checkpoint.commit()
+
+        assert self._limits(transactions)[3] == 15.0
+        assert self._limits(transactions, call=1)[2] == 15.0
 
     @pytest.mark.parametrize("timeouts", [{}, {"transaction_timeout": 60}])
     def test_revoke_gives_the_sweeps_no_time(self, clock, timeouts):
@@ -294,6 +335,19 @@ class TestCheckpointSweepBudget:
 
         assert self._limits(transactions, call=0) == [0.0, 0.0]
         assert self._limits(transactions, call=1) == [0.0, 0.0]
+        # ``force`` makes the zero limit replace an explicit max_sweep_duration.
+        for tx in transactions:
+            for call in tx.set_sweep_time_limit.call_args_list:
+                assert call.kwargs == {"force": True}
+
+    def test_normal_commit_does_not_force_the_limit(self, clock):
+        checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
+        (tx,) = self._transactions(checkpoint, clock, [0])
+
+        checkpoint.commit()
+
+        for call in tx.set_sweep_time_limit.call_args_list:
+            assert call.kwargs == {"force": False}
 
     def test_no_budget_when_the_timeouts_are_unknown(self, clock):
         checkpoint = _checkpoint(exactly_once=True)
@@ -358,6 +412,40 @@ class TestCheckpointFencedProducer:
         """Without exactly-once the producer has no transactions to fence."""
         checkpoint = _checkpoint(exactly_once=False)
         error = KafkaException(self.FATAL)
+        checkpoint._producer.flush.side_effect = error
+
+        with pytest.raises(KafkaException) as exc_info:
+            checkpoint.commit()
+
+        assert exc_info.value is error
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            KafkaException("a plain string"),
+            KafkaException(),
+            KafkaException(FENCED),
+        ],
+        ids=["string-arg", "no-args", "fenced-in-a-sink"],
+    )
+    def test_kafka_exception_from_a_sink_is_unchanged(self, clock, error):
+        """
+        A sink can raise any ``KafkaException`` from its own client. It is not
+        an error of the transactional producer of the application.
+        """
+        checkpoint = _checkpoint(exactly_once=True)
+        sink = MagicMock()
+        sink.flush.side_effect = error
+        checkpoint._sink_manager = MagicMock(sinks=[sink])
+
+        with pytest.raises(KafkaException) as exc_info:
+            checkpoint.commit()
+
+        assert exc_info.value is error
+
+    def test_kafka_exception_without_a_kafka_error_is_unchanged(self, clock):
+        checkpoint = _checkpoint(exactly_once=True)
+        error = KafkaException("a plain string")
         checkpoint._producer.flush.side_effect = error
 
         with pytest.raises(KafkaException) as exc_info:

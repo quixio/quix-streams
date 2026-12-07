@@ -136,16 +136,17 @@ class RocksDBOptions(RocksDBOptionsType):
         Set this option to give the sweep of each store partition a fixed
         time limit. The limit applies per store partition, so the total per
         checkpoint is up to this value times the number of assigned store
-        partitions.
+        partitions. On a revoke the Application ignores it and gives the
+        sweeps no time, so the store is released quickly.
 
         When it is ``None``, the Application limits the sweeps automatically:
         all store partitions of one checkpoint share a time budget of 25% of
         ``transaction.timeout.ms`` (with ``processing_guarantee="exactly-once"``)
         or 25% of ``max.poll.interval.ms`` (otherwise). Each store partition
-        gets an equal share of the time that is left, so one slow partition
+        with expiry work gets an equal share of the time that is left, so one slow partition
         cannot use the time of the others.
-        Must be strictly positive if set; ``<= 0`` raises ``ValueError`` at
-        construction. Only meaningful for TTL-enabled stores.
+        Must be strictly positive if set; ``<= 0`` or NaN raises ``ValueError``
+        at construction. Only meaningful for TTL-enabled stores.
         Default - ``None`` (the automatic budget of the checkpoint).
     :param rate_limit_bytes_per_sec: limit for the write rate of RocksDB
         background work (memtable flushes and compactions), in bytes per
@@ -332,14 +333,16 @@ class RocksDBOptions(RocksDBOptionsType):
                 "max_evictions_per_flush must be a strictly positive int, "
                 f"got {self.max_evictions_per_flush!r}"
             )
-        if self.max_sweep_duration is not None and self.max_sweep_duration <= 0:
+        # "not > 0" also rejects NaN, which would turn the limit off silently.
+        if self.max_sweep_duration is not None and not self.max_sweep_duration > 0:
             raise ValueError(
                 "max_sweep_duration must be a strictly positive number of "
                 f"seconds or None, got {self.max_sweep_duration!r}"
             )
         for name in ("rate_limit_bytes_per_sec", "max_background_jobs"):
             value = getattr(self, name)
-            if value is not None and value <= 0:
+            # A float fails later, when RocksDB opens the store.
+            if value is not None and (not isinstance(value, int) or value <= 0):
                 raise ValueError(
                     f"{name} must be a strictly positive int or None, got {value!r}"
                 )

@@ -368,6 +368,7 @@ class RocksDBStorePartition(StorePartition):
         # Time limit for the next sweep, set by the transaction from the
         # checkpoint's time budget. Used when ``max_sweep_duration`` is not set.
         self._sweep_time_limit: Optional[float] = None
+        self._sweep_time_limit_forced = False
         # Uniform expiry for the pre-existing records of a POPULATED legacy
         # store when TTL is enabled on it. ``None`` lets the triggering
         # ``state.set(..., ttl=...)`` write derive an implicit window from its
@@ -5003,13 +5004,17 @@ class RocksDBStorePartition(StorePartition):
     # TTL machinery (only used when ``uses_ttl_stamps`` is True).
     # ------------------------------------------------------------------
 
-    def set_sweep_time_limit(self, seconds: Optional[float]) -> None:
+    def set_sweep_time_limit(
+        self, seconds: Optional[float], force: bool = False
+    ) -> None:
         """
         Set the time limit in seconds for the next TTL sweep. It is the share
         of the checkpoint's time budget for this partition. An explicit
-        ``max_sweep_duration`` option takes priority over it.
+        ``max_sweep_duration`` option takes priority over it, unless ``force``
+        is set (the checkpoint does that on a revoke).
         """
         self._sweep_time_limit = seconds
+        self._sweep_time_limit_forced = force
 
     def _sweep_deadline(self, started_at: float) -> tuple[Optional[float], str]:
         """
@@ -5017,7 +5022,7 @@ class RocksDBStorePartition(StorePartition):
         ``started_at`` must stop (``None`` for no time limit), and the name of
         the limit for the sweep log.
         """
-        if self._max_sweep_duration is not None:
+        if self._max_sweep_duration is not None and not self._sweep_time_limit_forced:
             return started_at + self._max_sweep_duration, "max_sweep_duration"
         if self._sweep_time_limit is not None:
             return started_at + self._sweep_time_limit, "checkpoint_time_budget"
@@ -5874,16 +5879,21 @@ class RocksDBStorePartition(StorePartition):
         store's ``LOCK`` file. Other IO errors are retried the same way, but
         they have a different cause, so they are left unchanged.
         """
-        # RocksDB reports "While lock file: <path>/LOCK: ..." or "lock hold by
-        # current process, ...: <path>/LOCK: ...". The message also contains the
-        # store path, so a plain search for "lock" would match "clock" or
-        # "blocks" in a path of an unrelated IO error.
+        # RocksDB reports a lock held by another process as "While lock file:
+        # <path>/LOCK: Resource temporarily unavailable", and a lock held by
+        # this process as "lock hold by current process, ...". Other errors on
+        # the LOCK file (no permission, read-only file system, no lock support
+        # on the file system) are not contention, and waiting does not fix them.
         message = str(exc)
-        if "/LOCK:" not in message and "lock file" not in message.lower():
+        held_by_other_process = (
+            "While lock file" in message
+            and "Resource temporarily unavailable" in message
+        )
+        if not held_by_other_process and "lock hold by current process" not in message:
             return
         raise RocksDBLockError(
-            f'Cannot open the RocksDB store at "{self._path}": another process '
-            f"still holds its LOCK file after {attempts} attempt(s). Usually "
+            f'Cannot open the RocksDB store at "{self._path}": its LOCK file '
+            f"is still held after {attempts} attempt(s). Usually "
             f"the previous owner of this partition has not closed the store "
             f"yet (for example it is in a slow commit during a rebalance), or a "
             f"second application instance uses the same state directory. "

@@ -3,7 +3,7 @@ import logging
 import time
 from abc import abstractmethod
 from threading import Thread
-from typing import Dict, Optional, Tuple
+from typing import Dict, Iterable, Optional, Tuple
 
 from confluent_kafka import KafkaError, KafkaException, TopicPartition
 
@@ -102,11 +102,50 @@ class _PhaseTimer:
         self._phases[phase] = now - self._phase_started_at
         self._phase_started_at = now
 
+    def finished(self, phase: str) -> bool:
+        return phase in self._phases
+
     def total(self) -> float:
         return time.monotonic() - self._started_at
 
     def __str__(self) -> str:
         return ", ".join(f"{name}={took:.2f}s" for name, took in self._phases.items())
+
+
+class _SweepBudget:
+    """
+    Divide the sweep time of one commit step between the store transactions
+    that remove expired entries in that step.
+
+    Each one gets a fair share of the time that is left: a slow partition
+    cannot use the time of the others, and unused time moves to the partitions
+    that follow.
+    """
+
+    def __init__(
+        self,
+        seconds: Optional[float],
+        transactions: Iterable[PartitionTransaction],
+        phase: str,
+        force: bool,
+    ) -> None:
+        self._deadline = None if seconds is None else time.monotonic() + seconds
+        self._phase = phase
+        self._force = force
+        self._sweepers_left = sum(t.sweep_phase == phase for t in transactions)
+
+    def assign(self, transaction: PartitionTransaction) -> None:
+        """Set the share of ``transaction``. Call it just before its step."""
+        if self._deadline is None:
+            return
+        time_left = max(0.0, self._deadline - time.monotonic())
+        # A transaction that reports no sweep gets a limit too, so a sweep it
+        # did not announce still has one. It does not reduce the other shares.
+        transaction.set_sweep_time_limit(
+            time_left / max(1, self._sweepers_left), force=self._force
+        )
+        if transaction.sweep_phase == self._phase:
+            self._sweepers_left -= 1
 
 
 class BaseCheckpoint:
@@ -125,6 +164,8 @@ class BaseCheckpoint:
         commit_every: int = 0,
     ):
         self._created_at = time.monotonic()
+        # When the first message of this checkpoint was processed.
+        self._first_offset_at: Optional[float] = None
         # A mapping of <(topic, partition): processed offset>
         self._tp_offsets: Dict[Tuple[str, int], int] = {}
         # A mapping of <(topic, partition): starting offset> with the first
@@ -177,6 +218,8 @@ class BaseCheckpoint:
         # in case of sink backpressure
         if tp not in self._starting_tp_offsets:
             self._starting_tp_offsets[tp] = offset
+            if self._first_offset_at is None:
+                self._first_offset_at = time.monotonic()
         self._total_offsets_processed += 1
 
     @abstractmethod
@@ -321,7 +364,9 @@ class Checkpoint(BaseCheckpoint):
         try:
             self._commit(revoking=revoking, timer=timer)
         except KafkaException as exc:
-            self._raise_if_producer_fenced(exc)
+            # An error from a sink flush is not an error of this producer.
+            if timer.finished("sinks"):
+                self._raise_if_producer_fenced(exc)
             raise
         finally:
             self._log_commit_timing(timer)
@@ -338,7 +383,9 @@ class Checkpoint(BaseCheckpoint):
         """
         if not self._exactly_once:
             return
-        error = exc.args[0]
+        error = exc.args[0] if exc.args else None
+        if not isinstance(error, KafkaError):
+            return
         if error.code() == KafkaError._FENCED:  # noqa: SLF001
             what = "was fenced by the broker"
         elif error.code() == KafkaError._FATAL:  # noqa: SLF001
@@ -365,27 +412,11 @@ class Checkpoint(BaseCheckpoint):
             f"Original error: {error.str()}",
         ) from exc
 
-    def _set_sweep_share(
-        self,
-        transaction: PartitionTransaction,
-        sweep_deadline: Optional[float],
-        transactions_left: int,
-    ) -> None:
-        """
-        Give the store a fair share of the sweep time that is left: a slow
-        partition cannot use the time of the others, and unused time moves to
-        the partitions that follow.
-        """
-        if sweep_deadline is None:
-            return
-        time_left = max(0.0, sweep_deadline - time.monotonic())
-        transaction.set_sweep_time_limit(time_left / transactions_left)
-
     def _sweep_budget(self) -> Optional[float]:
         """
         The time in seconds that the store partitions of this checkpoint can
-        use together to remove expired entries, or ``None`` when the timeouts
-        are not known (direct ``Checkpoint`` construction).
+        use together to remove expired entries in one commit step, or ``None``
+        when the timeouts are not known (direct ``Checkpoint`` construction).
 
         With exactly-once the Kafka transaction is open during the commit, so
         ``transaction.timeout.ms`` is the limit to stay below. Otherwise it is
@@ -420,8 +451,13 @@ class Checkpoint(BaseCheckpoint):
                 total,
                 self._max_poll_interval,
             )
-        # The Kafka transaction is open from the creation of the checkpoint.
-        transaction_age = time.monotonic() - self._created_at
+        # The broker starts the transaction timer at the first produce, which
+        # cannot be earlier than the first processed message. The creation
+        # time of the checkpoint is not used: a state recovery can run between
+        # it and the first message.
+        if self._first_offset_at is None:
+            return
+        transaction_age = time.monotonic() - self._first_offset_at
         if (
             self._exactly_once
             and self._transaction_timeout is not None
@@ -494,20 +530,19 @@ class Checkpoint(BaseCheckpoint):
         # No sweep time on a revoke: it runs inside the rebalance callback with
         # its own short budget, and the next owner waits for the store lock.
         # The sweeps then handle one entry each and continue after the rebalance.
-        sweep_budget = 0.0 if revoking else self._sweep_budget()
-        sweep_deadline = (
-            time.monotonic() + sweep_budget if sweep_budget is not None else None
-        )
+        # That also replaces an explicit ``max_sweep_duration`` (``force``).
+        sweep_seconds = 0.0 if revoking else self._sweep_budget()
         transactions = list(self._store_transactions.items())
-        if sweep_deadline is not None and transactions:
+        if sweep_seconds is not None and transactions:
             # The share of a partition is fixed before it starts, so only the
             # partitions that follow get the time it did not use. Rotate the
             # order, so each partition gets the largest share in turn.
             start = next(_sweep_rotation) % len(transactions)
             transactions = transactions[start:] + transactions[:start]
-        for index, ((stream_id, partition, store_name), transaction) in enumerate(
-            transactions
-        ):
+        sweep_budget = _SweepBudget(
+            sweep_seconds, (t for _, t in transactions), "prepare", force=revoking
+        )
+        for (stream_id, partition, store_name), transaction in transactions:
             topics = self._dataframe_registry.get_topics_for_stream_id(
                 stream_id=stream_id
             )
@@ -521,9 +556,7 @@ class Checkpoint(BaseCheckpoint):
                     f'Detected a failed transaction for store "{store_name}", '
                     f"the checkpoint is aborted"
                 )
-            self._set_sweep_share(
-                transaction, sweep_deadline, len(transactions) - index
-            )
+            sweep_budget.assign(transaction)
             transaction.prepare(processed_offsets=processed_offsets)
 
         timer.mark("state_prepare")
@@ -629,7 +662,13 @@ class Checkpoint(BaseCheckpoint):
         # offsets.
         # Get produced offsets after flushing the producer
         produced_offsets = self._producer.offsets
-        for index, (_, transaction) in enumerate(transactions):
+        # A store with ``ttl_changelog_tombstones=False`` sweeps here and not
+        # in ``prepare()``. These sweeps get a new budget of the same size:
+        # the time of steps 2-4 must not leave them with nothing.
+        sweep_budget = _SweepBudget(
+            sweep_seconds, (t for _, t in transactions), "flush", force=revoking
+        )
+        for _, transaction in transactions:
             # Get the changelog topic-partition for the given transaction
             # It can be None if changelog topics are disabled in the app config
             changelog_tp = transaction.changelog_topic_partition
@@ -652,12 +691,7 @@ class Checkpoint(BaseCheckpoint):
             changelog_offset = (
                 produced_offsets.get(changelog_tp) if changelog_tp is not None else None
             )
-            # A store with ``ttl_changelog_tombstones=False`` sweeps here and
-            # not in ``prepare()``. Its share comes from what is left of the
-            # same budget.
-            self._set_sweep_share(
-                transaction, sweep_deadline, len(transactions) - index
-            )
+            sweep_budget.assign(transaction)
             transaction.flush(changelog_offset=changelog_offset)
         timer.mark("state_flush")
 

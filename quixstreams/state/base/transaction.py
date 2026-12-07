@@ -578,7 +578,7 @@ class PartitionTransaction(ABC, Generic[K, V]):
         else:
             return self._partition.exists(key_serialized, cf_name=cf_name)
 
-    def set_sweep_time_limit(self, seconds: float) -> None:
+    def set_sweep_time_limit(self, seconds: float, force: bool = False) -> None:
         """
         Set the time that the store can use to remove expired entries during
         the commit of this transaction.
@@ -588,7 +588,19 @@ class PartitionTransaction(ABC, Generic[K, V]):
         Stores that do not need a limit ignore it.
 
         :param seconds: the time limit in seconds
+        :param force: when `True`, the limit also replaces a time limit from
+            the store's own options. The checkpoint sets it on a revoke.
         """
+
+    @property
+    def sweep_phase(self) -> Optional[str]:
+        """
+        The step of the commit in which this transaction removes expired
+        entries: `"prepare"`, `"flush"`, or `None` when it removes none.
+        The checkpoint divides its time budget between the transactions that
+        remove entries in the same step.
+        """
+        return None
 
     @validate_transaction_status(PartitionTransactionStatus.STARTED)
     def prepare(self, processed_offsets: Optional[dict[str, int]] = None) -> None:

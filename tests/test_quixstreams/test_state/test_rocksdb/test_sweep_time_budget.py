@@ -59,7 +59,7 @@ class TestMaxSweepDurationValidation:
     def test_positive_accepted(self):
         assert RocksDBOptions(max_sweep_duration=0.5).max_sweep_duration == 0.5
 
-    @pytest.mark.parametrize("value", [0, -1, -0.5])
+    @pytest.mark.parametrize("value", [0, -1, -0.5, float("nan")])
     def test_non_positive_raises(self, value):
         with pytest.raises(ValueError, match="max_sweep_duration"):
             RocksDBOptions(max_sweep_duration=value)
@@ -191,11 +191,13 @@ class TestSweepLogging:
         assert "stopped_by=max_sweep_duration" in message
 
 
-def _checkpoint_with_limit(partition, offset: int, limit: float) -> None:
+def _checkpoint_with_limit(
+    partition, offset: int, limit: float, force: bool = False
+) -> None:
     """A checkpoint that hands the partition a share of the checkpoint budget."""
     tx = partition.begin()
     tx.set(key="advance", value="t", prefix=PREFIX, timestamp=5000, ttl=TTL)
-    tx.set_sweep_time_limit(limit)
+    tx.set_sweep_time_limit(limit, force=force)
     tx.prepare(processed_offsets={"topic": offset})
     tx.flush(changelog_offset=offset)
 
@@ -243,6 +245,35 @@ class TestSweepCheckpointTimeLimit:
             _checkpoint_with_limit(partition, 2, limit=0.0)
 
             assert _live_keys(partition) == 1
+
+    def test_forced_limit_replaces_max_sweep_duration(
+        self, store_partition_factory, tombstones
+    ):
+        """On a revoke the checkpoint forces a zero limit on every store."""
+        options = _options(ttl_changelog_tombstones=tombstones, max_sweep_duration=3600)
+        with store_partition_factory(options=options) as partition:
+            _seed_expiring_keys(partition)
+            _checkpoint_with_limit(partition, 2, limit=0.0, force=True)
+            assert _live_keys(partition) == EXPIRED_KEYS  # 10 - 1 evicted + "advance"
+
+            # The next checkpoint uses max_sweep_duration again.
+            _checkpoint(partition, 3, {"advance": "t"}, timestamp=5000)
+            assert _live_keys(partition) == 1
+
+    def test_sweep_phase(self, store_partition_factory, tombstones):
+        options = _options(ttl_changelog_tombstones=tombstones)
+        with store_partition_factory(options=options) as partition:
+            # No TTL write yet: the store has no expiry index.
+            tx = partition.begin()
+            tx.set(key="k", value="v", prefix=PREFIX)
+            assert tx.sweep_phase is None
+            del tx
+
+            _seed_expiring_keys(partition)
+            tx = partition.begin()
+            assert tx.sweep_phase is None  # read-only
+            tx.set(key="k", value="v", prefix=PREFIX, timestamp=5000, ttl=TTL)
+            assert tx.sweep_phase == ("prepare" if tombstones else "flush")
 
     def test_limit_does_not_carry_over_to_the_next_checkpoint(
         self, store_partition_factory, tombstones
