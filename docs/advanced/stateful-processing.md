@@ -682,7 +682,7 @@ By default the budget is automatic. All store partitions of one checkpoint share
 | `exactly-once` | `transaction.timeout.ms` (default 60 s) | 15 s |
 | `at-least-once` | `max.poll.interval.ms` (default 300 s) | 75 s |
 
-Each store partition gets an equal share of the time that is left. One slow partition therefore cannot use the time of the others, and the time that a fast partition does not use moves to the partitions that follow. If you increase one of the timeouts, the budget grows with it.
+Each store partition gets an equal share of the time that is left. One slow partition therefore cannot use the time of the others, and the time that a fast partition does not use moves to the partitions that follow. The order of the partitions rotates between checkpoints, so each partition gets the largest share in turn. If you increase one of the timeouts, the budget grows with it.
 
 To give each store partition a fixed limit instead, set `max_sweep_duration`:
 

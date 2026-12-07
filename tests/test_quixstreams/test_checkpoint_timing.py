@@ -6,6 +6,7 @@ These Kafka-free tests check that a slow commit says where the time went, and
 that the application warns before it reaches either timeout.
 """
 
+import itertools
 import logging
 from unittest.mock import MagicMock, patch
 
@@ -161,6 +162,13 @@ class TestCheckpointSweepBudget:
     Each store partition gets a fair share of the time that is left.
     """
 
+    @pytest.fixture(autouse=True)
+    def rotation_from_zero(self):
+        with patch(
+            "quixstreams.checkpointing.checkpoint._sweep_rotation", itertools.count()
+        ):
+            yield
+
     def _transactions(self, checkpoint, clock, prepare_seconds: list[float]):
         transactions = []
         for index, seconds in enumerate(prepare_seconds):
@@ -218,6 +226,35 @@ class TestCheckpointSweepBudget:
         checkpoint.commit()
 
         assert self._limits(transactions) == [7.5, 0.0]
+
+    def test_first_served_partition_rotates_between_checkpoints(self, clock):
+        """
+        The share is fixed before a partition starts, so only the partitions
+        that come later get the time that earlier ones did not use. The order
+        rotates, so each partition is the last one (with the largest share) in
+        turn.
+        """
+        last_served = []
+        for _ in range(4):
+            checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
+            transactions = self._transactions(checkpoint, clock, [0, 0, 0])
+            checkpoint.commit()
+            limits = self._limits(transactions)
+            assert sorted(limits) == [5.0, 7.5, 15.0]
+            last_served.append(limits.index(15.0))
+
+        assert last_served == [2, 0, 1, 2]
+
+    def test_order_does_not_rotate_without_a_budget(self, clock):
+        order = []
+        for _ in range(2):
+            checkpoint = _checkpoint(exactly_once=True)
+            transactions = self._transactions(checkpoint, clock, [0, 0, 0])
+            for index, tx in enumerate(transactions):
+                tx.prepare.side_effect = lambda index=index, **_: order.append(index)
+            checkpoint.commit()
+
+        assert order == [0, 1, 2, 0, 1, 2]
 
     def test_no_budget_when_the_timeouts_are_unknown(self, clock):
         checkpoint = _checkpoint(exactly_once=True)

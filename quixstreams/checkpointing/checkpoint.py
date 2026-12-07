@@ -1,3 +1,4 @@
+import itertools
 import logging
 import time
 from abc import abstractmethod
@@ -77,6 +78,10 @@ _TIMEOUT_WARNING_FRACTION = 0.5
 # to remove expired entries. The rest of the commit (changelog produce, producer
 # flush, offsets commit) needs the remaining time.
 _SWEEP_BUDGET_FRACTION = 0.25
+
+# Counts the checkpoints that had a sweep budget. It rotates the order of the
+# store partitions in the commit, so each partition is served last in turn.
+_sweep_rotation = itertools.count()
 
 
 class _PhaseTimer:
@@ -429,12 +434,15 @@ class Checkpoint(BaseCheckpoint):
         sweep_deadline = (
             time.monotonic() + sweep_budget if sweep_budget is not None else None
         )
-        transactions_left = len(self._store_transactions)
-        for (
-            stream_id,
-            partition,
-            store_name,
-        ), transaction in self._store_transactions.items():
+        transactions = list(self._store_transactions.items())
+        if sweep_deadline is not None and transactions:
+            # The share of a partition is fixed before it starts, so only the
+            # partitions that follow get the time it did not use. Rotate the
+            # order, so each partition gets the largest share in turn.
+            start = next(_sweep_rotation) % len(transactions)
+            transactions = transactions[start:] + transactions[:start]
+        transactions_left = len(transactions)
+        for (stream_id, partition, store_name), transaction in transactions:
             topics = self._dataframe_registry.get_topics_for_stream_id(
                 stream_id=stream_id
             )
