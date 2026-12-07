@@ -63,6 +63,37 @@ _IDLE_ABORT_TIMEOUT = 30.0
 # ~90-110s Quix Cloud SIGTERM grace.
 _REVOKE_FLUSH_FLOOR = 5.0
 
+# A commit that takes at least this long (seconds) logs its time per phase at
+# INFO level. Faster commits log it at DEBUG level, so a healthy application
+# does not write one line for each checkpoint.
+_SLOW_COMMIT_THRESHOLD = 1.0
+
+# Warn when a commit uses at least this fraction of "max.poll.interval.ms" or
+# of "transaction.timeout.ms".
+_TIMEOUT_WARNING_FRACTION = 0.5
+
+
+class _PhaseTimer:
+    """
+    Record how long each phase of a checkpoint commit takes.
+    """
+
+    def __init__(self) -> None:
+        self._started_at = self._phase_started_at = time.monotonic()
+        self._phases: Dict[str, float] = {}
+
+    def mark(self, phase: str) -> None:
+        """Close the current phase under the name ``phase``."""
+        now = time.monotonic()
+        self._phases[phase] = now - self._phase_started_at
+        self._phase_started_at = now
+
+    def total(self) -> float:
+        return time.monotonic() - self._started_at
+
+    def __str__(self) -> str:
+        return ", ".join(f"{name}={took:.2f}s" for name, took in self._phases.items())
+
 
 class BaseCheckpoint:
     """
@@ -80,6 +111,8 @@ class BaseCheckpoint:
         commit_every: int = 0,
     ):
         self._created_at = time.monotonic()
+        # When the first message of this checkpoint was processed.
+        self._first_offset_at: Optional[float] = None
         # A mapping of <(topic, partition): processed offset>
         self._tp_offsets: Dict[Tuple[str, int], int] = {}
         # A mapping of <(topic, partition): starting offset> with the first
@@ -132,6 +165,8 @@ class BaseCheckpoint:
         # in case of sink backpressure
         if tp not in self._starting_tp_offsets:
             self._starting_tp_offsets[tp] = offset
+            if self._first_offset_at is None:
+                self._first_offset_at = time.monotonic()
         self._total_offsets_processed += 1
 
     @abstractmethod
@@ -167,6 +202,8 @@ class Checkpoint(BaseCheckpoint):
         commit_every: int = 0,
         revoke_flush_timeout: float = -1.0,
         offset_resets: Optional[Dict[Tuple[str, int], int]] = None,
+        max_poll_interval: Optional[float] = None,
+        transaction_timeout: Optional[float] = None,
     ):
         super().__init__(
             commit_interval=commit_interval,
@@ -183,6 +220,10 @@ class Checkpoint(BaseCheckpoint):
         # -1.0 is librdkafka "infinite", preserving the pre-existing behavior for
         # any caller that omits it; the Application always supplies it.
         self._revoke_flush_timeout = revoke_flush_timeout
+        # "max.poll.interval.ms" and "transaction.timeout.ms" in seconds. The
+        # commit warns when it gets close to one of them. None disables that.
+        self._max_poll_interval = max_poll_interval
+        self._transaction_timeout = transaction_timeout
         # Shared with ProcessingContext so aborted checkpoints retain resets.
         # These are next offsets, not offsets of processed messages.
         self._offset_resets = offset_resets if offset_resets is not None else {}
@@ -265,6 +306,60 @@ class Checkpoint(BaseCheckpoint):
             ``max.poll.interval.ms``). ``None`` off the revoke path leaves every
             op with its legacy unbounded/normal behavior.
         """
+        timer = _PhaseTimer()
+        try:
+            self._commit(revoking=revoking, timer=timer)
+        finally:
+            self._log_commit_timing(timer)
+
+    def _log_commit_timing(self, timer: _PhaseTimer) -> None:
+        """
+        Log where the commit time went, and warn when the commit gets close to
+        ``max.poll.interval.ms`` or ``transaction.timeout.ms``.
+        """
+        total = timer.total()
+        logger.log(
+            logging.INFO if total >= _SLOW_COMMIT_THRESHOLD else logging.DEBUG,
+            "Checkpoint: commit took %.2fs (%s)",
+            total,
+            timer,
+        )
+        if (
+            self._max_poll_interval is not None
+            and total >= self._max_poll_interval * _TIMEOUT_WARNING_FRACTION
+        ):
+            logger.warning(
+                "Checkpoint: the commit took %.0fs. The consumer cannot poll "
+                'during a commit, and "max.poll.interval.ms" is %.0fs. If a '
+                "commit takes longer than that, the consumer leaves the group "
+                "and a rebalance starts.",
+                total,
+                self._max_poll_interval,
+            )
+        # The broker starts the transaction timer at the first produce. The
+        # closest known time is the end of the first processed message, so the
+        # age can be too low by the time that message took. The creation time
+        # of the checkpoint is not used: a state recovery can run between it
+        # and the first message.
+        if self._first_offset_at is None:
+            return
+        transaction_age = time.monotonic() - self._first_offset_at
+        if (
+            self._exactly_once
+            and self._transaction_timeout is not None
+            and transaction_age >= self._transaction_timeout * _TIMEOUT_WARNING_FRACTION
+        ):
+            logger.warning(
+                "Checkpoint: the Kafka transaction was open for up to %.0fs, "
+                'and "transaction.timeout.ms" is %.0fs. If a transaction stays '
+                "open longer than that, the broker aborts it and fences the "
+                'producer. Decrease "commit_interval", make the commit faster, '
+                'or increase "transaction.timeout.ms".',
+                transaction_age,
+                self._transaction_timeout,
+            )
+
+    def _commit(self, *, revoking: bool, timer: _PhaseTimer) -> None:
         # One shared budget for the whole revoke callback; None (unbounded) off
         # the revoke path or when revoke_flush_timeout is the -1.0 sentinel.
         deadline = (
@@ -315,6 +410,8 @@ class Checkpoint(BaseCheckpoint):
             self._abort_transaction_if_eos(revoking=revoking, deadline=deadline)
             return
 
+        timer.mark("sinks")
+
         # Step 2. Produce the changelogs
         for (
             stream_id,
@@ -335,6 +432,8 @@ class Checkpoint(BaseCheckpoint):
                     f"the checkpoint is aborted"
                 )
             transaction.prepare(processed_offsets=processed_offsets)
+
+        timer.mark("state_prepare")
 
         # Step 3. Flush producer to trigger all delivery callbacks and ensure that
         # all messages are produced
@@ -387,6 +486,8 @@ class Checkpoint(BaseCheckpoint):
                     f"the producer flush timeout"
                 )
 
+        timer.mark("producer_flush")
+
         # Step 4. Commit offsets to Kafka
         # Do not make a reset durable until its state recovery has completed.
         # In particular, an interrupted latest reset must retain its original
@@ -429,6 +530,8 @@ class Checkpoint(BaseCheckpoint):
                 if committed.error:
                     raise CheckpointConsumerCommitError(committed.error)
 
+        timer.mark("offsets_commit")
+
         # Step 5. Flush state store partitions to the disk together with changelog
         # offsets.
         # Get produced offsets after flushing the producer
@@ -457,6 +560,7 @@ class Checkpoint(BaseCheckpoint):
                 produced_offsets.get(changelog_tp) if changelog_tp is not None else None
             )
             transaction.flush(changelog_offset=changelog_offset)
+        timer.mark("state_flush")
 
         for tp, offset in reset_offsets.items():
             if self._offset_resets.get(tp) == offset:
