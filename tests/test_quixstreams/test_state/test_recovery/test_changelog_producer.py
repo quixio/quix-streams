@@ -1,5 +1,11 @@
 import uuid
+from unittest.mock import MagicMock
 
+import pytest
+from confluent_kafka import KafkaError, KafkaException
+
+from quixstreams.internal_producer import InternalProducer
+from quixstreams.kafka.exceptions import KafkaProducerFencedError
 from quixstreams.state import ChangelogProducer, ChangelogProducerFactory
 
 
@@ -44,6 +50,57 @@ class TestChangelogProducer:
 
         for k in expected:
             assert getattr(message, k)() == expected[k]
+
+
+class TestChangelogProducerFenced:
+    """
+    A fenced transactional producer surfaces on the changelog produce of a
+    normal checkpoint. The raw librdkafka error says nothing about the cause,
+    and its traceback points at ``recovery.py``.
+    """
+
+    def _changelog_producer(self, error: KafkaError) -> ChangelogProducer:
+        producer = MagicMock(spec_set=InternalProducer)
+        producer.produce.side_effect = KafkaException(error)
+        return ChangelogProducer(
+            changelog_name="changelog__topic", partition=3, producer=producer
+        )
+
+    def test_fenced_error_explains_cause_and_settings(self):
+        error = KafkaError(KafkaError._FENCED, "Producer fenced", fatal=True)
+        changelog_producer = self._changelog_producer(error)
+
+        with pytest.raises(KafkaProducerFencedError) as exc_info:
+            changelog_producer.produce(key=b"key", value=b"value")
+
+        message = str(exc_info.value)
+        assert "changelog__topic" in message
+        assert "checkpoint" in message
+        assert "transaction.timeout.ms" in message
+        assert "transactional.id" in message
+        assert "Producer fenced" in message
+
+    def test_fenced_error_keeps_the_kafka_error(self):
+        """Handlers of ``KafkaException`` must see the same error as before."""
+        error = KafkaError(KafkaError._FENCED, "Producer fenced", fatal=True)
+        changelog_producer = self._changelog_producer(error)
+
+        with pytest.raises(KafkaException) as exc_info:
+            changelog_producer.produce(key=b"key", value=b"value")
+
+        assert exc_info.value.args[0] is error
+        assert exc_info.value.args[0].code() == KafkaError._FENCED
+        assert isinstance(exc_info.value.__cause__, KafkaException)
+
+    def test_other_kafka_errors_are_unchanged(self):
+        error = KafkaError(KafkaError._MSG_TIMED_OUT, "Timed out")
+        changelog_producer = self._changelog_producer(error)
+
+        with pytest.raises(KafkaException) as exc_info:
+            changelog_producer.produce(key=b"key", value=b"value")
+
+        assert not isinstance(exc_info.value, KafkaProducerFencedError)
+        assert exc_info.value.args[0] is error
 
 
 class TestChangelogProducerFactory:
