@@ -1,7 +1,7 @@
 import dataclasses
 import threading
 from datetime import timedelta
-from typing import Dict, Mapping, Optional
+from typing import Callable, Dict, Mapping, Optional
 
 import rocksdict
 from rocksdict import DBCompressionType
@@ -122,6 +122,32 @@ class RocksDBOptions(RocksDBOptionsType):
         ``max.poll.interval.ms``. The original ``10_000`` sustained only ~300
         evictions/s once checkpoints grew, which loses the race against expiry
         and lets the store grow without bound.
+    :param rate_limit_bytes_per_sec: limit for the write rate of RocksDB
+        background work (memtable flushes and compactions), in bytes per
+        second. RocksDB decides when a compaction starts, and a compaction
+        reads and rewrites full files; this option bounds how fast it can
+        write. It does not limit application writes or reads. RocksDB also
+        sets ``bytes_per_sync`` to 1 MB when a rate limit is set.
+        The limit also applies to the write of in-memory data when the store
+        closes, so a low limit makes a close (and a rebalance) slow: about
+        one second for each ``rate_limit_bytes_per_sec`` bytes of unflushed
+        data after compression.
+        The limit applies **per store partition** (each one is a separate
+        RocksDB database), not to the whole process. Divide the throughput of
+        the storage by the number of store partitions on one process.
+        Must be strictly positive if set.
+        Default - ``None`` (no rate limit, the RocksDB default).
+    :param max_background_jobs: maximum number of concurrent RocksDB background
+        jobs (flushes and compactions) per store partition.
+        Must be strictly positive if set.
+        Default - ``None`` (the RocksDB default, ``2``).
+    :param rocksdict_options_callback: a function that receives the
+        ``rocksdict.Options`` object after all the settings above are applied,
+        and can adjust it in place. Use it for RocksDB settings that this class
+        does not expose, for example
+        ``lambda opts: opts.set_level_zero_file_num_compaction_trigger(8)``.
+        Settings changed here are not validated by Quix Streams.
+        Default - ``None``.
     :param legacy_records_ttl: expiry for pre-existing records when enabling
         TTL on a **populated** legacy store that already holds un-stamped
         records. When ``None`` (the default), the migration still completes:
@@ -235,6 +261,10 @@ class RocksDBOptions(RocksDBOptionsType):
     ttl_changelog_tombstones: bool = True
     ttl_rollback: bool = False
     ttl_force_flip: bool = False
+    # New fields go at the end, so positional arguments keep their meaning.
+    rate_limit_bytes_per_sec: Optional[int] = None
+    max_background_jobs: Optional[int] = None
+    rocksdict_options_callback: Optional[Callable[[rocksdict.Options], None]] = None
 
     def __post_init__(self) -> None:
         if self.legacy_records_ttl is not None and self.legacy_records_ttl <= timedelta(
@@ -280,6 +310,13 @@ class RocksDBOptions(RocksDBOptionsType):
                 "max_evictions_per_flush must be a strictly positive int, "
                 f"got {self.max_evictions_per_flush!r}"
             )
+        for name in ("rate_limit_bytes_per_sec", "max_background_jobs"):
+            value = getattr(self, name)
+            # A float fails later, when RocksDB opens the store.
+            if value is not None and (not isinstance(value, int) or value <= 0):
+                raise ValueError(
+                    f"{name} must be a strictly positive int or None, got {value!r}"
+                )
         if self.ttl_rollback and self.ttl_force_flip:
             # Contradictory levers: one reverts a store to legacy, the other
             # forces it into TTL mode. Rejected here so a pure-config mistake
@@ -320,4 +357,11 @@ class RocksDBOptions(RocksDBOptionsType):
         compression_type = COMPRESSION_TYPES[self.compression_type]
         opts.set_compression_type(compression_type)
         opts.set_max_total_wal_size(size=self.max_total_wal_size)
+        if self.rate_limit_bytes_per_sec is not None:
+            # Refill period and fairness are the RocksDB defaults.
+            opts.set_ratelimiter(self.rate_limit_bytes_per_sec, 100_000, 10)
+        if self.max_background_jobs is not None:
+            opts.set_max_background_jobs(self.max_background_jobs)
+        if self.rocksdict_options_callback is not None:
+            self.rocksdict_options_callback(opts)
         return opts
