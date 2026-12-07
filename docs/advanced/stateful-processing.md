@@ -718,7 +718,7 @@ A network filesystem (NFS, Amazon EFS, Azure Files) or a volume with a throughpu
 
 1. State reads in your callbacks and in the TTL sweep become slow.
 2. The sweep and the changelog writes run inside the checkpoint commit. During a commit the consumer does not poll, and with `processing_guarantee="exactly-once"` the Kafka transaction is open.
-3. A commit longer than `transaction.timeout.ms` (default 60 seconds) makes the broker abort the transaction and fence the producer. The checkpoint commit then fails and the application stops. In most cases the error is `KafkaProducerFencedError`, which names these causes.
+3. A commit longer than `transaction.timeout.ms` (default 60 seconds) makes the broker abort the transaction and fence the producer. The checkpoint commit then fails with `KafkaProducerFencedError`, which names these causes, and the application stops.
 4. A commit longer than `max.poll.interval.ms` (default 300 seconds) makes the consumer leave the group, and a rebalance starts.
 5. On each rebalance, every replica closes and reopens its stores. If the previous owner of a partition is still in a slow commit, the new owner cannot take the RocksDB `LOCK` file of that store. After `open_max_retries` attempts the application stops with `RocksDBLockError`. Other errors on the `LOCK` file, for example a missing permission, keep the original RocksDB error.
 
@@ -739,9 +739,6 @@ app = Application(
         # Optional: a fixed time limit for the TTL sweep per store partition
         # and flush. Without it, the sweeps share 25% of the timeout above.
         max_sweep_duration=2.0,
-        # Limit the write rate of RocksDB flushes and compactions,
-        # in bytes per second per store partition
-        rate_limit_bytes_per_sec=1024 * 1024,
         # Limit concurrent RocksDB background jobs per store partition
         max_background_jobs=1,
         # Wait longer for the previous owner to release a store
@@ -752,8 +749,8 @@ app = Application(
 
 Notes:
 
-- `rate_limit_bytes_per_sec` and `max_background_jobs` apply per store partition, because each store partition is a separate RocksDB database. To stay below a throughput limit of the volume, divide the limit by the number of store partitions that one replica owns (or that share the volume).
-- The rate limit applies to RocksDB background work only. It does not limit the reads and writes of your application. When a rate limit is set, RocksDB also sets `bytes_per_sync` to 1 MB.
+- `max_background_jobs` and `rate_limit_bytes_per_sec` apply per store partition, because each store partition is a separate RocksDB database.
+- `rate_limit_bytes_per_sec` limits how fast RocksDB writes its files in flushes and compactions. It does not limit the reads and writes of your application. Use it with care: when a store closes (on a rebalance or at shutdown), RocksDB first writes the data that is still in memory to disk, and the rate limit also applies to that write. In our measurement with a limit of 1 MiB per second, closing a store with 20 MB of data that does not compress took 20 seconds, and data that compresses well took much less. During that time the store stays locked for the next owner. Do not set the limit much lower than `write_buffer_size` (default 64 MB) divided by the time you accept for one close. When a rate limit is set, RocksDB also sets `bytes_per_sync` to 1 MB.
 - During a rebalance, the total time to open all stores is limited to half of `max.poll.interval.ms`. A larger `open_max_retries` cannot extend that limit.
 - For RocksDB settings that `RocksDBOptions` does not expose, pass `rocksdict_options_callback`. It receives the `rocksdict.Options` object after all other settings are applied:
 

@@ -134,5 +134,15 @@ class ProcessingContext:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self._offset_resets.clear()
         if self.exactly_once:
-            self.producer.abort_transaction(5)
+            try:
+                self.producer.abort_transaction(5)
+            except Exception as exc:
+                if exc_val is None:
+                    raise
+                # The application already stops with an error. A fenced
+                # producer also rejects the abort; that second error must not
+                # replace the first one.
+                logger.warning(
+                    "Could not abort the Kafka transaction during shutdown: %s", exc
+                )
         self.printer.clear()

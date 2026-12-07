@@ -154,6 +154,10 @@ class RocksDBOptions(RocksDBOptionsType):
         reads and rewrites full files; this option bounds how fast it can
         write. It does not limit application writes or reads. RocksDB also
         sets ``bytes_per_sync`` to 1 MB when a rate limit is set.
+        The limit also applies to the write of in-memory data when the store
+        closes, so a low limit makes a close (and a rebalance) slow: about
+        one second for each ``rate_limit_bytes_per_sec`` bytes of unflushed
+        data after compression.
         The limit applies **per store partition** (each one is a separate
         RocksDB database), not to the whole process. Divide the throughput of
         the storage by the number of store partitions on one process.

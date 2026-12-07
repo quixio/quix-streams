@@ -363,10 +363,13 @@ class Checkpoint(BaseCheckpoint):
         timer = _PhaseTimer()
         try:
             self._commit(revoking=revoking, timer=timer)
-        except KafkaException as exc:
+        except (KafkaException, SystemError) as exc:
+            # The flush of a fenced producer fails with a SystemError that has
+            # the KafkaException as its cause (confluent-kafka 2.15).
+            kafka_exc = exc if isinstance(exc, KafkaException) else exc.__cause__
             # An error from a sink flush is not an error of this producer.
-            if timer.finished("sinks"):
-                self._raise_if_producer_fenced(exc)
+            if isinstance(kafka_exc, KafkaException) and timer.finished("sinks"):
+                self._raise_if_producer_fenced(kafka_exc)
             raise
         finally:
             self._log_commit_timing(timer)
@@ -451,10 +454,11 @@ class Checkpoint(BaseCheckpoint):
                 total,
                 self._max_poll_interval,
             )
-        # The broker starts the transaction timer at the first produce, which
-        # cannot be earlier than the first processed message. The creation
-        # time of the checkpoint is not used: a state recovery can run between
-        # it and the first message.
+        # The broker starts the transaction timer at the first produce. The
+        # closest known time is the end of the first processed message, so the
+        # age can be too low by the time that message took. The creation time
+        # of the checkpoint is not used: a state recovery can run between it
+        # and the first message.
         if self._first_offset_at is None:
             return
         transaction_age = time.monotonic() - self._first_offset_at
