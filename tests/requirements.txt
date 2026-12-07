@@ -13,3 +13,4 @@ pymysql>=1.0,<2
 mysql-replication>=1.0.17,<1.0.18
 boto3>=1.35.65,<2.0
 mypy-boto3-s3>=1.35.65,<2.0
+mypy-boto3-kinesis>=1.35.65,<2.0
