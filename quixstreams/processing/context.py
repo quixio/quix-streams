@@ -41,7 +41,8 @@ class ProcessingContext:
     # Application always supplies ApplicationConfig.revoke_flush_timeout.
     revoke_flush_timeout: float = -1.0
     # "max.poll.interval.ms" and "transaction.timeout.ms" in seconds. The
-    # checkpoint uses them to warn when a commit gets close to a timeout.
+    # checkpoint uses them to limit the time of the TTL sweeps and to warn when
+    # a commit gets close to a timeout.
     max_poll_interval: Optional[float] = None
     transaction_timeout: Optional[float] = None
 

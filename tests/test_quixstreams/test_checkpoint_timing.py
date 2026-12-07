@@ -6,6 +6,7 @@ These Kafka-free tests check that a slow commit says where the time went, and
 that the application warns before it reaches either timeout.
 """
 
+import itertools
 import logging
 from unittest.mock import MagicMock, patch
 
@@ -68,6 +69,7 @@ def _add_transaction(checkpoint: Checkpoint, clock: FakeClock, prepare_seconds: 
     tx = MagicMock(spec_set=PartitionTransaction)
     tx.failed = False
     tx.changelog_topic_partition = None
+    tx.sweep_phase = "prepare"
     tx.prepare.side_effect = lambda **_: clock.advance(prepare_seconds)
     checkpoint._store_transactions = {("stream", 0, "default"): tx}
     return tx
@@ -171,6 +173,190 @@ class TestCheckpointCommitTiming:
             checkpoint.commit()
 
         assert _records(caplog, logging.WARNING) == []
+
+
+class TestCheckpointSweepBudget:
+    """
+    Without an explicit ``max_sweep_duration``, the TTL sweeps of one checkpoint
+    share a time budget derived from the timeout that a slow commit can exceed.
+    Each store partition gets a fair share of the time that is left.
+    """
+
+    @pytest.fixture(autouse=True)
+    def rotation_from_zero(self):
+        with patch(
+            "quixstreams.checkpointing.checkpoint._sweep_rotation", itertools.count()
+        ):
+            yield
+
+    def _transactions(
+        self, checkpoint, clock, prepare_seconds: list[float], phase="prepare"
+    ):
+        transactions = []
+        for index, seconds in enumerate(prepare_seconds):
+            tx = MagicMock(spec_set=PartitionTransaction)
+            tx.failed = False
+            tx.changelog_topic_partition = None
+            tx.sweep_phase = phase
+            tx.prepare.side_effect = lambda seconds=seconds, **_: clock.advance(seconds)
+            transactions.append(tx)
+            checkpoint._store_transactions[("stream", index, "default")] = tx
+        return transactions
+
+    def _limits(self, transactions, call: int = 0) -> list[float]:
+        """The limits set before prepare (call 0) or before flush (call 1)."""
+        return [
+            tx.set_sweep_time_limit.call_args_list[call].args[0]
+            if len(tx.set_sweep_time_limit.call_args_list) > call
+            else None
+            for tx in transactions
+        ]
+
+    def test_exactly_once_budget_comes_from_transaction_timeout(self, clock):
+        checkpoint = _checkpoint(
+            exactly_once=True, transaction_timeout=60, max_poll_interval=300
+        )
+        transactions = self._transactions(checkpoint, clock, [0, 0, 0])
+
+        checkpoint.commit()
+
+        # 25% of 60 s = 15 s for the checkpoint. Unused time moves to the
+        # partitions that follow.
+        assert self._limits(transactions) == [5.0, 7.5, 15.0]
+
+    def test_at_least_once_budget_comes_from_max_poll_interval(self, clock):
+        checkpoint = _checkpoint(
+            exactly_once=False, transaction_timeout=60, max_poll_interval=300
+        )
+        transactions = self._transactions(checkpoint, clock, [0, 0, 0])
+
+        checkpoint.commit()
+
+        assert self._limits(transactions) == [25.0, 37.5, 75.0]
+
+    def test_slow_partition_cannot_use_the_share_of_the_others(self, clock):
+        checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
+        # The first partition gets 5 s and (with its changelog writes) uses 6 s.
+        transactions = self._transactions(checkpoint, clock, [6, 1, 0])
+
+        checkpoint.commit()
+
+        assert self._limits(transactions) == [5.0, 4.5, 8.0]
+
+    def test_used_up_budget_gives_zero_not_negative(self, clock):
+        checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
+        transactions = self._transactions(checkpoint, clock, [20, 0])
+
+        checkpoint.commit()
+
+        assert self._limits(transactions) == [7.5, 0.0]
+
+    def test_first_served_partition_rotates_between_checkpoints(self, clock):
+        """
+        The share is fixed before a partition starts, so only the partitions
+        that come later get the time that earlier ones did not use. The order
+        rotates, so each partition is the last one (with the largest share) in
+        turn.
+        """
+        last_served = []
+        for _ in range(4):
+            checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
+            transactions = self._transactions(checkpoint, clock, [0, 0, 0])
+            checkpoint.commit()
+            limits = self._limits(transactions)
+            assert sorted(limits) == [5.0, 7.5, 15.0]
+            last_served.append(limits.index(15.0))
+
+        assert last_served == [2, 0, 1, 2]
+
+    def test_order_does_not_rotate_without_a_budget(self, clock):
+        order = []
+        for _ in range(2):
+            checkpoint = _checkpoint(exactly_once=True)
+            transactions = self._transactions(checkpoint, clock, [0, 0, 0])
+            for index, tx in enumerate(transactions):
+                tx.prepare.side_effect = lambda index=index, **_: order.append(index)
+            checkpoint.commit()
+
+        assert order == [0, 1, 2, 0, 1, 2]
+
+    def test_flush_time_sweeps_share_a_budget(self, clock):
+        """
+        With ``ttl_changelog_tombstones=False`` a store sweeps at flush time.
+        Those sweeps must share a budget too, not get one full share each.
+        """
+        checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
+        transactions = self._transactions(checkpoint, clock, [0, 0, 0], phase="flush")
+        for tx, seconds in zip(transactions, [2, 1, 0]):
+            tx.flush.side_effect = lambda seconds=seconds, **_: clock.advance(seconds)
+
+        checkpoint.commit()
+
+        assert self._limits(transactions, call=1) == [5.0, 6.5, 12.0]
+
+    def test_flush_time_budget_starts_at_the_flush_step(self, clock):
+        """
+        The changelog produce and the producer flush come before the state
+        flush. Their time must not leave the flush-time sweeps with nothing.
+        """
+        checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
+        transactions = self._transactions(checkpoint, clock, [10, 10], phase="flush")
+        checkpoint._producer.flush.side_effect = lambda **_: clock.advance(16) or 0
+
+        checkpoint.commit()
+
+        assert self._limits(transactions, call=1) == [7.5, 15.0]
+
+    def test_only_transactions_that_sweep_take_a_share(self, clock):
+        """
+        A store without TTL, or a transaction that only read state, removes no
+        expired entries. It must not take time from the stores that do.
+        """
+        checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
+        transactions = self._transactions(checkpoint, clock, [0, 0, 0, 0])
+        for tx in transactions[:2]:
+            tx.sweep_phase = None
+        transactions[2].sweep_phase = "flush"
+
+        checkpoint.commit()
+
+        assert self._limits(transactions)[3] == 15.0
+        assert self._limits(transactions, call=1)[2] == 15.0
+
+    @pytest.mark.parametrize("timeouts", [{}, {"transaction_timeout": 60}])
+    def test_revoke_gives_the_sweeps_no_time(self, clock, timeouts):
+        """
+        A revoke runs inside the rebalance callback with its own short budget,
+        and the next owner waits for the store lock. The sweep can wait.
+        """
+        checkpoint = _checkpoint(exactly_once=True, **timeouts)
+        transactions = self._transactions(checkpoint, clock, [0, 0])
+
+        checkpoint.commit(revoking=True)
+
+        assert self._limits(transactions, call=0) == [0.0, 0.0]
+        assert self._limits(transactions, call=1) == [0.0, 0.0]
+        # ``force`` makes the zero limit replace an explicit max_sweep_duration.
+        for tx in transactions:
+            for call in tx.set_sweep_time_limit.call_args_list:
+                assert call.kwargs == {"force": True}
+
+    def test_normal_commit_does_not_force_the_limit(self, clock):
+        checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
+        (tx,) = self._transactions(checkpoint, clock, [0])
+
+        checkpoint.commit()
+
+        for call in tx.set_sweep_time_limit.call_args_list:
+            assert call.kwargs == {"force": False}
+
+    def test_no_budget_when_the_timeouts_are_unknown(self, clock):
+        checkpoint = _checkpoint(exactly_once=True)
+        transactions = self._transactions(checkpoint, clock, [0, 0])
+
+        checkpoint.commit()
+
+        assert self._limits(transactions) == [None, None]
 
 
 class TestCheckpointFencedProducer:

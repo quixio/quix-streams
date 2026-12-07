@@ -122,6 +122,32 @@ class RocksDBOptions(RocksDBOptionsType):
         ``max.poll.interval.ms``. The original ``10_000`` sustained only ~300
         evictions/s once checkpoints grew, which loses the race against expiry
         and lets the store grow without bound.
+    :param max_sweep_duration: time limit in seconds for the TTL sweep of one
+        store partition during a single ``flush()``. It works next to
+        ``max_evictions_per_flush``: the sweep stops when either limit is
+        reached, and the next flush continues from there. The sweep always
+        handles at least one entry of the expiry index, so expiry cannot stall.
+
+        ``max_evictions_per_flush`` bounds the sweep by count, and each entry
+        costs one read from disk. On slow or throughput-limited storage (for
+        example a network filesystem) the time for that count has no upper
+        bound, and the sweep runs inside the checkpoint commit: a slow sweep
+        can exceed ``transaction.timeout.ms`` or ``max.poll.interval.ms``.
+        Set this option to give the sweep of each store partition a fixed
+        time limit. The limit applies per store partition, so the total per
+        checkpoint is up to this value times the number of assigned store
+        partitions. On a revoke the Application ignores it and gives the
+        sweeps no time, so the store is released quickly.
+
+        When it is ``None``, the Application limits the sweeps automatically:
+        all store partitions of one checkpoint share a time budget of 25% of
+        ``transaction.timeout.ms`` (with ``processing_guarantee="exactly-once"``)
+        or 25% of ``max.poll.interval.ms`` (otherwise). Each store partition
+        with expiry work gets an equal share of the time that is left, so one slow partition
+        cannot use the time of the others.
+        Must be strictly positive if set; ``<= 0`` or NaN raises ``ValueError``
+        at construction. Only meaningful for TTL-enabled stores.
+        Default - ``None`` (the automatic budget of the checkpoint).
     :param max_background_jobs: maximum number of concurrent RocksDB background
         jobs (flushes and compactions) per store partition.
         Must be strictly positive if set.
@@ -250,6 +276,7 @@ class RocksDBOptions(RocksDBOptionsType):
     # New fields go at the end, so positional arguments keep their meaning.
     max_background_jobs: Optional[int] = None
     rocksdict_options_callback: Optional[Callable[[rocksdict.Options], None]] = None
+    max_sweep_duration: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.legacy_records_ttl is not None and self.legacy_records_ttl <= timedelta(
@@ -294,6 +321,12 @@ class RocksDBOptions(RocksDBOptionsType):
             raise ValueError(
                 "max_evictions_per_flush must be a strictly positive int, "
                 f"got {self.max_evictions_per_flush!r}"
+            )
+        # "not > 0" also rejects NaN, which would turn the limit off silently.
+        if self.max_sweep_duration is not None and not self.max_sweep_duration > 0:
+            raise ValueError(
+                "max_sweep_duration must be a strictly positive number of "
+                f"seconds or None, got {self.max_sweep_duration!r}"
             )
         # A float fails later, when RocksDB opens the store.
         if self.max_background_jobs is not None and (
