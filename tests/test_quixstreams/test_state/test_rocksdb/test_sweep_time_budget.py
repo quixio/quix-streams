@@ -256,3 +256,26 @@ class TestSweepCheckpointTimeLimit:
             _checkpoint(partition, 3, {"advance": "t"}, timestamp=5000)
 
             assert _live_keys(partition) == 1
+
+
+class TestSweepLimitAtFlush:
+    """
+    With ``ttl_changelog_tombstones=False`` the sweep runs at flush time. The
+    checkpoint sets the share again before the flush, when it knows how much
+    of the budget is left.
+    """
+
+    def test_limit_set_after_prepare_applies_to_the_flush_time_sweep(
+        self, store_partition_factory
+    ):
+        options = _options(ttl_changelog_tombstones=False)
+        with store_partition_factory(options=options) as partition:
+            _seed_expiring_keys(partition)
+            tx = partition.begin()
+            tx.set(key="advance", value="t", prefix=PREFIX, timestamp=5000, ttl=TTL)
+            tx.set_sweep_time_limit(3600)
+            tx.prepare(processed_offsets={"topic": 2})
+            tx.set_sweep_time_limit(0.0)
+            tx.flush(changelog_offset=2)
+
+            assert _live_keys(partition) == EXPIRED_KEYS  # 10 - 1 evicted + "advance"

@@ -583,8 +583,9 @@ class PartitionTransaction(ABC, Generic[K, V]):
         Set the time that the store can use to remove expired entries during
         the commit of this transaction.
 
-        The checkpoint calls it before `prepare()` with the share of its time
-        budget for this store partition. Stores without such work ignore it.
+        The checkpoint calls it before `prepare()` and again before `flush()`,
+        each time with the share of its time budget for this store partition.
+        Stores that do not need a limit ignore it.
 
         :param seconds: the time limit in seconds
         """

@@ -1468,9 +1468,12 @@ class ApplicationConfig(BaseSettings):
 
     @property
     def flush_timeout(self) -> float:
+        # float(): librdkafka also accepts config values as strings
         return (
-            self.consumer_extra_config.get(
-                "max.poll.interval.ms", _default_max_poll_interval_ms
+            float(
+                self.consumer_extra_config.get(
+                    "max.poll.interval.ms", _default_max_poll_interval_ms
+                )
             )
             / 1000
         )  # convert to seconds
@@ -1482,8 +1485,10 @@ class ApplicationConfig(BaseSettings):
     @property
     def transaction_timeout(self) -> float:
         return (
-            self.producer_extra_config.get(
-                "transaction.timeout.ms", _default_transaction_timeout_ms
+            float(
+                self.producer_extra_config.get(
+                    "transaction.timeout.ms", _default_transaction_timeout_ms
+                )
             )
             / 1000
         )  # convert to seconds

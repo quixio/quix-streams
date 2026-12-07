@@ -11,12 +11,14 @@ import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
+from confluent_kafka import KafkaError, KafkaException
 
 from quixstreams.app import Application
 from quixstreams.checkpointing import Checkpoint
 from quixstreams.dataframe import DataFrameRegistry
 from quixstreams.internal_consumer import InternalConsumer
 from quixstreams.internal_producer import InternalProducer
+from quixstreams.kafka.exceptions import KafkaProducerFencedError
 from quixstreams.sinks import SinkManager
 from quixstreams.state import StateStoreManager
 from quixstreams.state.base import PartitionTransaction
@@ -180,10 +182,11 @@ class TestCheckpointSweepBudget:
             checkpoint._store_transactions[("stream", index, "default")] = tx
         return transactions
 
-    def _limits(self, transactions) -> list[float]:
+    def _limits(self, transactions, call: int = 0) -> list[float]:
+        """The limits set before prepare (call 0) or before flush (call 1)."""
         return [
-            tx.set_sweep_time_limit.call_args.args[0]
-            if tx.set_sweep_time_limit.called
+            tx.set_sweep_time_limit.call_args_list[call].args[0]
+            if len(tx.set_sweep_time_limit.call_args_list) > call
             else None
             for tx in transactions
         ]
@@ -256,6 +259,42 @@ class TestCheckpointSweepBudget:
 
         assert order == [0, 1, 2, 0, 1, 2]
 
+    def test_flush_time_sweeps_share_what_is_left_of_the_same_budget(self, clock):
+        """
+        With ``ttl_changelog_tombstones=False`` a store sweeps at flush time.
+        Those sweeps must share the budget too, not get one full share each.
+        """
+        checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
+        transactions = self._transactions(checkpoint, clock, [0, 0, 0])
+        for tx, seconds in zip(transactions, [2, 1, 0]):
+            tx.flush.side_effect = lambda seconds=seconds, **_: clock.advance(seconds)
+
+        checkpoint.commit()
+
+        assert self._limits(transactions, call=1) == [5.0, 6.5, 12.0]
+
+    def test_flush_time_share_is_zero_when_the_budget_is_used(self, clock):
+        checkpoint = _checkpoint(exactly_once=True, transaction_timeout=60)
+        transactions = self._transactions(checkpoint, clock, [10, 10])
+
+        checkpoint.commit()
+
+        assert self._limits(transactions, call=1) == [0.0, 0.0]
+
+    @pytest.mark.parametrize("timeouts", [{}, {"transaction_timeout": 60}])
+    def test_revoke_gives_the_sweeps_no_time(self, clock, timeouts):
+        """
+        A revoke runs inside the rebalance callback with its own short budget,
+        and the next owner waits for the store lock. The sweep can wait.
+        """
+        checkpoint = _checkpoint(exactly_once=True, **timeouts)
+        transactions = self._transactions(checkpoint, clock, [0, 0])
+
+        checkpoint.commit(revoking=True)
+
+        assert self._limits(transactions, call=0) == [0.0, 0.0]
+        assert self._limits(transactions, call=1) == [0.0, 0.0]
+
     def test_no_budget_when_the_timeouts_are_unknown(self, clock):
         checkpoint = _checkpoint(exactly_once=True)
         transactions = self._transactions(checkpoint, clock, [0, 0])
@@ -263,6 +302,78 @@ class TestCheckpointSweepBudget:
         checkpoint.commit()
 
         assert self._limits(transactions) == [None, None]
+
+
+class TestCheckpointFencedProducer:
+    """
+    A fenced transactional producer fails the commit with a raw librdkafka
+    error: ``_FENCED`` from the producer flush or the transaction commit, or
+    ``_FATAL`` from the next produce. The checkpoint explains it.
+    """
+
+    FENCED = KafkaError(KafkaError._FENCED, "Producer fenced", fatal=True)
+    FATAL = KafkaError(KafkaError._FATAL, "Local: Fatal error", fatal=True)
+
+    def _assert_explained(self, exc: Exception, error: KafkaError):
+        assert isinstance(exc, KafkaProducerFencedError)
+        # Handlers of KafkaException see the same error as before.
+        assert isinstance(exc, KafkaException)
+        assert exc.args[0] is error
+        message = str(exc)
+        assert "transaction.timeout.ms" in message
+        assert "transactional.id" in message
+        assert error.str() in message
+
+    def test_fenced_at_producer_flush(self, clock):
+        checkpoint = _checkpoint(exactly_once=True)
+        checkpoint._producer.flush.side_effect = KafkaException(self.FENCED)
+
+        with pytest.raises(KafkaException) as exc_info:
+            checkpoint.commit()
+
+        self._assert_explained(exc_info.value, self.FENCED)
+
+    def test_fenced_at_transaction_commit(self, clock):
+        checkpoint = _checkpoint(exactly_once=True)
+        checkpoint._producer.commit_transaction.side_effect = KafkaException(
+            self.FENCED
+        )
+
+        with pytest.raises(KafkaException) as exc_info:
+            checkpoint.commit()
+
+        self._assert_explained(exc_info.value, self.FENCED)
+
+    def test_fatal_error_at_changelog_produce(self, clock):
+        checkpoint = _checkpoint(exactly_once=True)
+        tx = _add_transaction(checkpoint, clock, prepare_seconds=0)
+        tx.prepare.side_effect = KafkaException(self.FATAL)
+
+        with pytest.raises(KafkaException) as exc_info:
+            checkpoint.commit()
+
+        self._assert_explained(exc_info.value, self.FATAL)
+
+    def test_fatal_error_without_transactions_is_unchanged(self, clock):
+        """Without exactly-once the producer has no transactions to fence."""
+        checkpoint = _checkpoint(exactly_once=False)
+        error = KafkaException(self.FATAL)
+        checkpoint._producer.flush.side_effect = error
+
+        with pytest.raises(KafkaException) as exc_info:
+            checkpoint.commit()
+
+        assert exc_info.value is error
+
+    def test_other_kafka_errors_are_unchanged(self, clock):
+        checkpoint = _checkpoint(exactly_once=True)
+        error = KafkaException(KafkaError(KafkaError._TIMED_OUT, "Timed out"))
+        checkpoint._producer.commit_transaction.side_effect = error
+
+        with pytest.raises(KafkaException) as exc_info:
+            checkpoint.commit()
+
+        assert exc_info.value is error
 
 
 class TestApplicationConfigTimeouts:
@@ -277,3 +388,14 @@ class TestApplicationConfigTimeouts:
             producer_extra_config={"transaction.timeout.ms": 300000},
         )
         assert app.config.transaction_timeout == 300.0
+
+    def test_timeouts_given_as_strings(self):
+        """librdkafka accepts config values as strings."""
+        app = Application(
+            broker_address="localhost:9092",
+            consumer_group="group",
+            producer_extra_config={"transaction.timeout.ms": "120000"},
+            consumer_extra_config={"max.poll.interval.ms": "600000"},
+        )
+        assert app.config.transaction_timeout == 120.0
+        assert app.config.flush_timeout == 600.0

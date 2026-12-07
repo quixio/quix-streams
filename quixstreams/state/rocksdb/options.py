@@ -126,7 +126,7 @@ class RocksDBOptions(RocksDBOptionsType):
         store partition during a single ``flush()``. It works next to
         ``max_evictions_per_flush``: the sweep stops when either limit is
         reached, and the next flush continues from there. The sweep always
-        handles at least one expired entry, so expiry cannot stall.
+        handles at least one entry of the expiry index, so expiry cannot stall.
 
         ``max_evictions_per_flush`` bounds the sweep by count, and each entry
         costs one read from disk. On slow or throughput-limited storage (for
@@ -151,7 +151,8 @@ class RocksDBOptions(RocksDBOptionsType):
         background work (memtable flushes and compactions), in bytes per
         second. RocksDB decides when a compaction starts, and a compaction
         reads and rewrites full files; this option bounds how fast it can
-        write. It does not limit application writes or reads.
+        write. It does not limit application writes or reads. RocksDB also
+        sets ``bytes_per_sync`` to 1 MB when a rate limit is set.
         The limit applies **per store partition** (each one is a separate
         RocksDB database), not to the whole process. Divide the throughput of
         the storage by the number of store partitions on one process.
@@ -276,15 +277,16 @@ class RocksDBOptions(RocksDBOptionsType):
     use_fsync: bool = True
     on_corrupted_recreate: bool = True
     max_evictions_per_flush: int = 150_000
-    max_sweep_duration: Optional[float] = None
-    rate_limit_bytes_per_sec: Optional[int] = None
-    max_background_jobs: Optional[int] = None
-    rocksdict_options_callback: Optional[Callable[[rocksdict.Options], None]] = None
     legacy_records_ttl: Optional[timedelta] = None
     legacy_backfill_chunk_size: int = 150_000
     ttl_changelog_tombstones: bool = True
     ttl_rollback: bool = False
     ttl_force_flip: bool = False
+    # New fields go at the end, so positional arguments keep their meaning.
+    max_sweep_duration: Optional[float] = None
+    rate_limit_bytes_per_sec: Optional[int] = None
+    max_background_jobs: Optional[int] = None
+    rocksdict_options_callback: Optional[Callable[[rocksdict.Options], None]] = None
 
     def __post_init__(self) -> None:
         if self.legacy_records_ttl is not None and self.legacy_records_ttl <= timedelta(

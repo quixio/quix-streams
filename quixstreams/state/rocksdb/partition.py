@@ -362,7 +362,9 @@ class RocksDBStorePartition(StorePartition):
         self._open_max_retries = self._options.open_max_retries
         self._open_retry_backoff = self._options.open_retry_backoff
         self._max_evictions_per_flush = self._options.max_evictions_per_flush
-        self._max_sweep_duration = self._options.max_sweep_duration
+        # ``getattr``: a custom options class written for an earlier release
+        # does not have this field.
+        self._max_sweep_duration = getattr(self._options, "max_sweep_duration", None)
         # Time limit for the next sweep, set by the transaction from the
         # checkpoint's time budget. Used when ``max_sweep_duration`` is not set.
         self._sweep_time_limit: Optional[float] = None
@@ -5872,7 +5874,12 @@ class RocksDBStorePartition(StorePartition):
         store's ``LOCK`` file. Other IO errors are retried the same way, but
         they have a different cause, so they are left unchanged.
         """
-        if "lock" not in str(exc).lower():
+        # RocksDB reports "While lock file: <path>/LOCK: ..." or "lock hold by
+        # current process, ...: <path>/LOCK: ...". The message also contains the
+        # store path, so a plain search for "lock" would match "clock" or
+        # "blocks" in a path of an unrelated IO error.
+        message = str(exc)
+        if "/LOCK:" not in message and "lock file" not in message.lower():
             return
         raise RocksDBLockError(
             f'Cannot open the RocksDB store at "{self._path}": another process '

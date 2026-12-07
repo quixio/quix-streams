@@ -6,6 +6,7 @@ settings that limit background I/O (rate limiter, background jobs) and the
 callback that lets an application adjust the ``rocksdict.Options`` object.
 """
 
+import dataclasses
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -75,6 +76,39 @@ class TestCompactionOptions:
             rocksdict_options_callback=lambda opts: opts.set_max_subcompactions(1),
         )
         with store_partition_factory(options=options) as partition:
+            tx = partition.begin()
+            tx.set(key="k", value="v", prefix=b"p")
+            tx.prepare(processed_offsets={"topic": 1})
+            tx.flush(changelog_offset=1)
+            assert partition.begin().get(key="k", prefix=b"p") == "v"
+
+
+class TestOptionsCompatibility:
+    def test_new_fields_are_after_the_existing_ones(self):
+        """Positional arguments of earlier releases keep their meaning."""
+        names = [field.name for field in dataclasses.fields(RocksDBOptions)]
+        assert names[-4:] == [
+            "max_sweep_duration",
+            "rate_limit_bytes_per_sec",
+            "max_background_jobs",
+            "rocksdict_options_callback",
+        ]
+
+    def test_custom_options_without_max_sweep_duration_still_work(
+        self, store_partition_factory
+    ):
+        """A custom options class written for an earlier release has no such field."""
+
+        class OlderOptions:
+            def __init__(self):
+                self._options = RocksDBOptions(open_max_retries=0)
+
+            def __getattr__(self, name):
+                if name == "max_sweep_duration":
+                    raise AttributeError(name)
+                return getattr(self._options, name)
+
+        with store_partition_factory(options=OlderOptions()) as partition:
             tx = partition.begin()
             tx.set(key="k", value="v", prefix=b"p")
             tx.prepare(processed_offsets={"topic": 1})

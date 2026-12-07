@@ -225,6 +225,10 @@ class RocksDBPartitionTransaction(PartitionTransaction[bytes, Any]):
 
     def set_sweep_time_limit(self, seconds: float) -> None:
         self._sweep_time_limit = seconds
+        # Also pass it on now: with ``ttl_changelog_tombstones=False`` the
+        # sweep runs at flush time, and the checkpoint sets the limit again
+        # after ``prepare()``.
+        self._partition.set_sweep_time_limit(seconds)
 
     # ------------------------------------------------------------------
     # TTL-aware write / read overrides.

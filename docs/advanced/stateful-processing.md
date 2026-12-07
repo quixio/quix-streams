@@ -659,7 +659,7 @@ The sweep stops when it reaches one of the limits. The next flush continues from
 
 Every index-entry visit counts against `max_evictions_per_flush`, including ghost entries left by TTL key re-stamps (a re-stamp mints a new index entry at the later expiry while the old entry becomes a ghost). This bounds the main-CF point-gets per flush. Ghosts are removed on each visit and converge to zero over successive sweeps.
 
-At the default `commit_interval` of 5 seconds, the default budget gives a sustained eviction capacity of about 30,000 keys per second per partition. If your expiration rate is higher, the state directory and the changelog grow although expiry is active. In that case, increase the budget:
+At the default `commit_interval` of 5 seconds, the default budget gives a sustained eviction capacity of up to 30,000 keys per second per partition, as long as the time budget below does not stop the sweep first. If your expiration rate is higher, the state directory and the changelog grow although expiry is active. In that case, increase the budget:
 
 ```python
 from quixstreams import Application
@@ -673,7 +673,7 @@ app = Application(
 
 Larger values increase the time spent inside each `flush()` call. Both limits apply per store partition, so the work of one checkpoint is up to the limit times the number of store partitions assigned to the process.
 
-The count budget assumes fast local storage: 150,000 evictions take about one second on a local disk. Each eviction reads one record from disk, so on slow storage the same count can take much longer. For that reason the sweeps also have a time budget.
+The count budget assumes fast local storage: 150,000 evictions took about one second in our measurement on a local disk. Each eviction reads one record from disk, so on slow storage the same count can take much longer. For that reason the sweeps also have a time budget.
 
 By default the budget is automatic. All store partitions of one checkpoint share 25% of the timeout that a slow commit can exceed:
 
@@ -682,7 +682,14 @@ By default the budget is automatic. All store partitions of one checkpoint share
 | `exactly-once` | `transaction.timeout.ms` (default 60 s) | 15 s |
 | `at-least-once` | `max.poll.interval.ms` (default 300 s) | 75 s |
 
-Each store partition gets an equal share of the time that is left. One slow partition therefore cannot use the time of the others, and the time that a fast partition does not use moves to the partitions that follow. The order of the partitions rotates between checkpoints, so each partition gets the largest share in turn. If you increase one of the timeouts, the budget grows with it.
+Each store partition gets an equal share of the time that is left. One slow partition therefore cannot use the time of the others, and the time that a fast partition does not use moves to the partitions that follow. The order of the partitions rotates between checkpoints, so the largest share does not always go to the same partition. If you increase one of the timeouts, the budget grows with it.
+
+Limits of the time budget:
+
+- It is a soft limit. The sweep checks the time between two entries, so one slow read can exceed it.
+- It covers the search for expired entries. The time to write their tombstones to the changelog is not part of the share; it reduces the time that is left for the partitions that follow.
+- When partitions are revoked in a rebalance, the sweeps get no time, so the store is released quickly. Each sweep then handles one entry and continues after the rebalance.
+- The in-memory store ignores the time budget.
 
 To give each store partition a fixed limit instead, set `max_sweep_duration`:
 
@@ -693,12 +700,12 @@ app = Application(
 )
 ```
 
-A sweep always handles at least one expired entry, so expiry cannot stop completely.
+A sweep always handles at least one entry of the expiry index, so expiry cannot stop completely.
 
 #### What the logs show
 
 - `TTL sweep tombstoned N expired entries ... visited=N duration=1.25s stopped_by=...` - one line per store partition and sweep. It is logged at `INFO` level when the sweep takes one second or more, or when a time limit stopped it. Other sweeps are logged at `DEBUG` level (set `QUIXSTREAMS_STATE_LOG_LEVEL=DEBUG`). `stopped_by` is `none`, `max_evictions_per_flush`, `max_sweep_duration` or `checkpoint_time_budget` (the automatic budget).
-- `Checkpoint: commit took 3.20s (sinks=0.00s, state_prepare=2.90s, producer_flush=0.10s, offsets_commit=0.15s, state_flush=0.05s)` - logged at `INFO` level when a commit takes one second or more. The sweep and the changelog writes are in `state_prepare`.
+- `Checkpoint: commit took 3.20s (sinks=0.00s, state_prepare=2.90s, producer_flush=0.10s, offsets_commit=0.15s, state_flush=0.05s)` - logged at `INFO` level when a commit takes one second or more. The sweep and the changelog writes are in `state_prepare`. With `ttl_changelog_tombstones=False` the sweep is in `state_flush`.
 - A `WARNING` when a commit takes more than half of `max.poll.interval.ms`, or when the Kafka transaction was open for more than half of `transaction.timeout.ms` (exactly-once only).
 
 
@@ -710,7 +717,7 @@ A network filesystem (NFS, Amazon EFS, Azure Files) or a volume with a throughpu
 
 1. State reads in your callbacks and in the TTL sweep become slow.
 2. The sweep and the changelog writes run inside the checkpoint commit. During a commit the consumer does not poll, and with `processing_guarantee="exactly-once"` the Kafka transaction is open.
-3. A commit longer than `transaction.timeout.ms` (default 60 seconds) makes the broker abort the transaction and fence the producer. The application stops with `KafkaProducerFencedError`.
+3. A commit longer than `transaction.timeout.ms` (default 60 seconds) makes the broker abort the transaction and fence the producer. The checkpoint commit then fails with `KafkaProducerFencedError` and the application stops.
 4. A commit longer than `max.poll.interval.ms` (default 300 seconds) makes the consumer leave the group, and a rebalance starts.
 5. On each rebalance, every replica closes and reopens its stores. If the previous owner of a partition is still in a slow commit, the new owner cannot take the RocksDB `LOCK` file of that store. After `open_max_retries` attempts the application stops with `RocksDBLockError`.
 
@@ -745,7 +752,7 @@ app = Application(
 Notes:
 
 - `rate_limit_bytes_per_sec` and `max_background_jobs` apply per store partition, because each store partition is a separate RocksDB database. To stay below a throughput limit of the volume, divide the limit by the number of store partitions that one replica owns (or that share the volume).
-- The rate limit applies to RocksDB background work only. It does not limit the reads and writes of your application.
+- The rate limit applies to RocksDB background work only. It does not limit the reads and writes of your application. When a rate limit is set, RocksDB also sets `bytes_per_sync` to 1 MB.
 - During a rebalance, the total time to open all stores is limited to half of `max.poll.interval.ms`. A larger `open_max_retries` cannot extend that limit.
 - For RocksDB settings that `RocksDBOptions` does not expose, pass `rocksdict_options_callback`. It receives the `rocksdict.Options` object after all other settings are applied:
 

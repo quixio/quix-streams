@@ -14,6 +14,8 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 from rocksdict import Rdict
 
+from quixstreams.exceptions import PartitionAssignmentError
+from quixstreams.kafka.consumer import _wrap_assignment_errors
 from quixstreams.state.rocksdb import (
     OpenDeadline,
     RocksDBOptions,
@@ -511,3 +513,40 @@ class TestRocksDBLockError:
                 RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
 
         assert exc_info.value is err
+
+    def test_io_error_with_lock_in_the_path_is_not_reported_as_lock(self, tmp_path):
+        """
+        The RocksDB message contains the store path. A path with "lock" in it
+        ("clock", "blocks") must not turn a different IO error into a lock error.
+        """
+        path = (tmp_path / "db").as_posix()
+        err = Exception(
+            "IO error: No space left on device: While appending to file: "
+            "/state/clock-events/blocks/000012.sst"
+        )
+        with patch.object(Rdict, "__init__", side_effect=err):
+            with pytest.raises(Exception) as exc_info:
+                RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+
+        assert exc_info.value is err
+
+    def test_lock_error_stays_a_partition_assignment_error(self, tmp_path):
+        """
+        The consumer always re-raises ``PartitionAssignmentError`` and never
+        passes it to ``on_consumer_error``. A lock failure during an assignment
+        must keep that route, as the raw RocksDB error did.
+        """
+        path = (tmp_path / "db").as_posix()
+        holder = RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+
+        @_wrap_assignment_errors
+        def on_assign():
+            RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+
+        try:
+            with pytest.raises(PartitionAssignmentError) as exc_info:
+                on_assign()
+        finally:
+            holder.close()
+
+        assert isinstance(exc_info.value, RocksDBLockError)

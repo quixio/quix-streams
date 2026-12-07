@@ -3,13 +3,12 @@ import logging
 import time
 from typing import Callable, Dict, List, Optional, Tuple, cast
 
-from confluent_kafka import OFFSET_BEGINNING, KafkaError, KafkaException
+from confluent_kafka import OFFSET_BEGINNING
 from confluent_kafka import TopicPartition as ConfluentPartition
 
 from quixstreams.internal_producer import InternalProducer
 from quixstreams.kafka import BaseConsumer
 from quixstreams.kafka.consumer import raise_for_msg_error
-from quixstreams.kafka.exceptions import KafkaProducerFencedError
 from quixstreams.models import SuccessfulConfluentKafkaMessageProto, Topic
 from quixstreams.models.topics import TopicConfig, TopicManager
 from quixstreams.models.types import Headers
@@ -449,39 +448,14 @@ class ChangelogProducer:
             stall detector measures THIS partition's outstanding records rather
             than the shared producer's global queue depth.
         """
-        try:
-            self._producer_for(migration).produce(
-                key=key,
-                value=value,
-                headers=headers,
-                partition=self._partition,
-                topic=self._changelog_name,
-                on_delivery=on_delivery,
-            )
-        except KafkaException as exc:
-            error = exc.args[0]
-            if error.code() != KafkaError._FENCED:  # noqa: SLF001
-                raise
-            raise KafkaProducerFencedError(
-                error,
-                f"The transactional producer was fenced while it wrote state "
-                f'changes to the changelog topic "{self._changelog_name}" '
-                f"(partition {self._partition}). This write is part of a "
-                f"normal checkpoint, not of state recovery. The broker no "
-                f"longer accepts this producer, and the application must "
-                f"restart. Likely causes: "
-                f"1) The Kafka transaction stayed open for longer than "
-                f"`transaction.timeout.ms` (default 60000), for example "
-                f"because a checkpoint commit was slow on slow state storage. "
-                f"Increase `transaction.timeout.ms` in `producer_extra_config`, "
-                f"or make the commit faster (see `commit_interval` and the "
-                f"RocksDBOptions `max_evictions_per_flush` and "
-                f"`max_sweep_duration`). "
-                f"2) A second producer started with the same "
-                f"`transactional.id`. Do not set a fixed `transactional.id` "
-                f"that more than one application instance uses. "
-                f"Original error: {error.str()}",
-            ) from exc
+        self._producer_for(migration).produce(
+            key=key,
+            value=value,
+            headers=headers,
+            partition=self._partition,
+            topic=self._changelog_name,
+            on_delivery=on_delivery,
+        )
 
     def flush(self, timeout: Optional[float] = None, migration: bool = False) -> int:
         return self._producer_for(migration).flush(timeout=timeout)

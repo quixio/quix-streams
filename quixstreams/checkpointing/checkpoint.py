@@ -5,12 +5,15 @@ from abc import abstractmethod
 from threading import Thread
 from typing import Dict, Optional, Tuple
 
-from confluent_kafka import KafkaException, TopicPartition
+from confluent_kafka import KafkaError, KafkaException, TopicPartition
 
 from quixstreams.dataframe import DataFrameRegistry
 from quixstreams.internal_consumer import InternalConsumer
 from quixstreams.internal_producer import InternalProducer
-from quixstreams.kafka.exceptions import KafkaProducerDeliveryError
+from quixstreams.kafka.exceptions import (
+    KafkaProducerDeliveryError,
+    KafkaProducerFencedError,
+)
 from quixstreams.sinks import SinkManager
 from quixstreams.sinks.base import BaseSink, SinkBackpressureError
 from quixstreams.state import (
@@ -317,8 +320,66 @@ class Checkpoint(BaseCheckpoint):
         timer = _PhaseTimer()
         try:
             self._commit(revoking=revoking, timer=timer)
+        except KafkaException as exc:
+            self._raise_if_producer_fenced(exc)
+            raise
         finally:
             self._log_commit_timing(timer)
+
+    def _raise_if_producer_fenced(self, exc: KafkaException) -> None:
+        """
+        Explain a fenced transactional producer.
+
+        When the broker fences the producer, librdkafka fails the commit with
+        ``_FENCED`` from the producer flush or the transaction commit, or with
+        the generic ``_FATAL`` from the next produce. Neither says what
+        happened, and the traceback of a failed changelog produce points at
+        ``recovery.py`` although it is a normal checkpoint.
+        """
+        if not self._exactly_once:
+            return
+        error = exc.args[0]
+        if error.code() == KafkaError._FENCED:  # noqa: SLF001
+            what = "was fenced by the broker"
+        elif error.code() == KafkaError._FATAL:  # noqa: SLF001
+            what = (
+                "has a fatal error. With Kafka transactions the usual reason is "
+                "that the broker fenced it"
+            )
+        else:
+            return
+        raise KafkaProducerFencedError(
+            error,
+            f"The transactional producer {what}, and the checkpoint commit "
+            f"failed. The broker no longer accepts this producer, and the "
+            f"application must restart. Likely causes: "
+            f"1) The Kafka transaction stayed open for longer than "
+            f'"transaction.timeout.ms" (default 60000), for example because a '
+            f"checkpoint commit was slow on slow state storage. Increase "
+            f'"transaction.timeout.ms" in "producer_extra_config", or make '
+            f'the commit faster (see "commit_interval" and the RocksDBOptions '
+            f'"max_evictions_per_flush" and "max_sweep_duration"). '
+            f'2) A second producer started with the same "transactional.id". '
+            f'Do not set a fixed "transactional.id" that more than one '
+            f"application instance uses. "
+            f"Original error: {error.str()}",
+        ) from exc
+
+    def _set_sweep_share(
+        self,
+        transaction: PartitionTransaction,
+        sweep_deadline: Optional[float],
+        transactions_left: int,
+    ) -> None:
+        """
+        Give the store a fair share of the sweep time that is left: a slow
+        partition cannot use the time of the others, and unused time moves to
+        the partitions that follow.
+        """
+        if sweep_deadline is None:
+            return
+        time_left = max(0.0, sweep_deadline - time.monotonic())
+        transaction.set_sweep_time_limit(time_left / transactions_left)
 
     def _sweep_budget(self) -> Optional[float]:
         """
@@ -430,7 +491,10 @@ class Checkpoint(BaseCheckpoint):
         timer.mark("sinks")
 
         # Step 2. Produce the changelogs
-        sweep_budget = self._sweep_budget()
+        # No sweep time on a revoke: it runs inside the rebalance callback with
+        # its own short budget, and the next owner waits for the store lock.
+        # The sweeps then handle one entry each and continue after the rebalance.
+        sweep_budget = 0.0 if revoking else self._sweep_budget()
         sweep_deadline = (
             time.monotonic() + sweep_budget if sweep_budget is not None else None
         )
@@ -441,8 +505,9 @@ class Checkpoint(BaseCheckpoint):
             # order, so each partition gets the largest share in turn.
             start = next(_sweep_rotation) % len(transactions)
             transactions = transactions[start:] + transactions[:start]
-        transactions_left = len(transactions)
-        for (stream_id, partition, store_name), transaction in transactions:
+        for index, ((stream_id, partition, store_name), transaction) in enumerate(
+            transactions
+        ):
             topics = self._dataframe_registry.get_topics_for_stream_id(
                 stream_id=stream_id
             )
@@ -456,13 +521,9 @@ class Checkpoint(BaseCheckpoint):
                     f'Detected a failed transaction for store "{store_name}", '
                     f"the checkpoint is aborted"
                 )
-            if sweep_deadline is not None:
-                # A fair share of the time that is left: a slow partition cannot
-                # use the time of the others, and unused time moves to the
-                # partitions that follow.
-                time_left = max(0.0, sweep_deadline - time.monotonic())
-                transaction.set_sweep_time_limit(time_left / transactions_left)
-            transactions_left -= 1
+            self._set_sweep_share(
+                transaction, sweep_deadline, len(transactions) - index
+            )
             transaction.prepare(processed_offsets=processed_offsets)
 
         timer.mark("state_prepare")
@@ -568,7 +629,7 @@ class Checkpoint(BaseCheckpoint):
         # offsets.
         # Get produced offsets after flushing the producer
         produced_offsets = self._producer.offsets
-        for transaction in self._store_transactions.values():
+        for index, (_, transaction) in enumerate(transactions):
             # Get the changelog topic-partition for the given transaction
             # It can be None if changelog topics are disabled in the app config
             changelog_tp = transaction.changelog_topic_partition
@@ -590,6 +651,12 @@ class Checkpoint(BaseCheckpoint):
             # during transaction
             changelog_offset = (
                 produced_offsets.get(changelog_tp) if changelog_tp is not None else None
+            )
+            # A store with ``ttl_changelog_tombstones=False`` sweeps here and
+            # not in ``prepare()``. Its share comes from what is left of the
+            # same budget.
+            self._set_sweep_share(
+                transaction, sweep_deadline, len(transactions) - index
             )
             transaction.flush(changelog_offset=changelog_offset)
         timer.mark("state_flush")
