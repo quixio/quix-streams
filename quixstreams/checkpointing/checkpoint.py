@@ -4,12 +4,15 @@ from abc import abstractmethod
 from threading import Thread
 from typing import Dict, Optional, Tuple
 
-from confluent_kafka import KafkaException, TopicPartition
+from confluent_kafka import KafkaError, KafkaException, TopicPartition
 
 from quixstreams.dataframe import DataFrameRegistry
 from quixstreams.internal_consumer import InternalConsumer
 from quixstreams.internal_producer import InternalProducer
-from quixstreams.kafka.exceptions import KafkaProducerDeliveryError
+from quixstreams.kafka.exceptions import (
+    KafkaProducerDeliveryError,
+    KafkaProducerFencedError,
+)
 from quixstreams.sinks import SinkManager
 from quixstreams.sinks.base import BaseSink, SinkBackpressureError
 from quixstreams.state import (
@@ -87,6 +90,9 @@ class _PhaseTimer:
         now = time.monotonic()
         self._phases[phase] = now - self._phase_started_at
         self._phase_started_at = now
+
+    def finished(self, phase: str) -> bool:
+        return phase in self._phases
 
     def total(self) -> float:
         return time.monotonic() - self._started_at
@@ -309,8 +315,57 @@ class Checkpoint(BaseCheckpoint):
         timer = _PhaseTimer()
         try:
             self._commit(revoking=revoking, timer=timer)
+        except (KafkaException, SystemError) as exc:
+            # The flush of a fenced producer fails with a SystemError that has
+            # the KafkaException as its cause (confluent-kafka 2.15).
+            kafka_exc = exc if isinstance(exc, KafkaException) else exc.__cause__
+            # An error from a sink flush is not an error of this producer.
+            if isinstance(kafka_exc, KafkaException) and timer.finished("sinks"):
+                self._raise_if_producer_fenced(kafka_exc)
+            raise
         finally:
             self._log_commit_timing(timer)
+
+    def _raise_if_producer_fenced(self, exc: KafkaException) -> None:
+        """
+        Explain a fenced transactional producer.
+
+        When the broker fences the producer, librdkafka fails the commit with
+        ``_FENCED`` from the producer flush or the transaction commit, or with
+        the generic ``_FATAL`` from the next produce. Neither says what
+        happened, and the traceback of a failed changelog produce points at
+        ``recovery.py`` although it is a normal checkpoint.
+        """
+        if not self._exactly_once:
+            return
+        error = exc.args[0] if exc.args else None
+        if not isinstance(error, KafkaError):
+            return
+        if error.code() == KafkaError._FENCED:  # noqa: SLF001
+            what = "was fenced by the broker"
+        elif error.code() == KafkaError._FATAL:  # noqa: SLF001
+            what = (
+                "has a fatal error. With Kafka transactions the usual reason is "
+                "that the broker fenced it"
+            )
+        else:
+            return
+        raise KafkaProducerFencedError(
+            error,
+            f"The transactional producer {what}, and the checkpoint commit "
+            f"failed. The broker no longer accepts this producer, and the "
+            f"application must restart. Likely causes: "
+            f"1) The Kafka transaction stayed open for longer than "
+            f'"transaction.timeout.ms" (default 60000), for example because a '
+            f"checkpoint commit was slow on slow state storage. Increase "
+            f'"transaction.timeout.ms" in "producer_extra_config", or make '
+            f'the commit faster (see "commit_interval" and the RocksDBOptions '
+            f'"max_evictions_per_flush"). '
+            f'2) A second producer started with the same "transactional.id". '
+            f'Do not set a fixed "transactional.id" that more than one '
+            f"application instance uses. "
+            f"Original error: {error.str()}",
+        ) from exc
 
     def _log_commit_timing(self, timer: _PhaseTimer) -> None:
         """
