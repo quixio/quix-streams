@@ -9,16 +9,22 @@ See docs/rocksdb-lock-contention-analysis.md:
 import logging
 import time
 from threading import Event
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock, call, patch
 
 import pytest
+from rocksdict import Rdict
 
+from quixstreams.exceptions import PartitionAssignmentError
+from quixstreams.kafka.consumer import _wrap_assignment_errors
 from quixstreams.state.rocksdb import (
     OpenDeadline,
     RocksDBOptions,
     RocksDBStorePartition,
 )
-from quixstreams.state.rocksdb.exceptions import RocksDBOpenAborted
+from quixstreams.state.rocksdb.exceptions import (
+    RocksDBLockError,
+    RocksDBOpenAborted,
+)
 
 
 class TestRocksDBFastShutdown:
@@ -435,3 +441,136 @@ class TestOpenDeadlineWiring:
             assert partition._open_deadline is deadline
         finally:
             store.revoke_partition(0)
+
+
+class TestRocksDBLockError:
+    """
+    A store that stays locked must fail with an error that says what the lock
+    means and which options control the wait, not with a bare RocksDB IO error.
+    """
+
+    def _assert_actionable(self, exc: Exception, path: str):
+        assert isinstance(exc, RocksDBLockError)
+        message = str(exc)
+        assert path in message
+        assert "still held" in message
+        assert "open_max_retries" in message
+        assert "open_retry_backoff" in message
+        # The RocksDB error stays visible, in the message and as the cause.
+        assert "lock" in str(exc.__cause__).lower()
+        assert str(exc.__cause__) in message
+
+    def test_retries_exhausted_raises_lock_error(self, tmp_path):
+        path = (tmp_path / "db").as_posix()
+        holder = RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+        try:
+            with pytest.raises(RocksDBLockError) as exc_info:
+                RocksDBStorePartition(
+                    path,
+                    options=RocksDBOptions(open_max_retries=2, open_retry_backoff=0.01),
+                )
+        finally:
+            holder.close()
+
+        self._assert_actionable(exc_info.value, path)
+        assert "open_max_retries=2" in str(exc_info.value)
+
+    def test_no_retries_raises_lock_error(self, tmp_path):
+        path = (tmp_path / "db").as_posix()
+        holder = RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+        try:
+            with pytest.raises(RocksDBLockError) as exc_info:
+                RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+        finally:
+            holder.close()
+
+        self._assert_actionable(exc_info.value, path)
+
+    def test_open_budget_exhausted_raises_lock_error(self, tmp_path):
+        path = (tmp_path / "db").as_posix()
+        holder = RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+        deadline = OpenDeadline()
+        deadline.arm(0.05)
+        try:
+            with pytest.raises(RocksDBLockError) as exc_info:
+                RocksDBStorePartition(
+                    path,
+                    options=RocksDBOptions(open_max_retries=100, open_retry_backoff=5),
+                    open_deadline=deadline,
+                )
+        finally:
+            holder.close()
+
+        self._assert_actionable(exc_info.value, path)
+        assert "max.poll.interval.ms" in str(exc_info.value)
+
+    def test_other_io_errors_are_not_reported_as_lock(self, tmp_path):
+        """An IO error is retried like a lock, but it is not described as one."""
+        path = (tmp_path / "db").as_posix()
+        err = Exception("IO error: No space left on device")
+        with patch.object(Rdict, "__init__", side_effect=err):
+            with pytest.raises(Exception) as exc_info:
+                RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+
+        assert exc_info.value is err
+
+    def test_io_error_with_lock_in_the_path_is_not_reported_as_lock(self, tmp_path):
+        """
+        The RocksDB message contains the store path. A path with "lock" in it
+        ("clock", "blocks") must not turn a different IO error into a lock error.
+        """
+        path = (tmp_path / "db").as_posix()
+        err = Exception(
+            "IO error: No space left on device: While appending to file: "
+            "/state/clock-events/blocks/000012.sst"
+        )
+        with patch.object(Rdict, "__init__", side_effect=err):
+            with pytest.raises(Exception) as exc_info:
+                RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+
+        assert exc_info.value is err
+
+    @pytest.mark.parametrize(
+        "reason, is_contention",
+        [
+            ("While lock file: {path}/LOCK: Resource temporarily unavailable", True),
+            ("While lock file: {path}/LOCK: No locks available", False),
+            ("while open a file for lock: {path}/LOCK: Permission denied", False),
+            ("while open a file for lock: {path}/LOCK: Read-only file system", False),
+        ],
+    )
+    def test_only_a_held_lock_is_reported_as_lock(
+        self, tmp_path, reason, is_contention
+    ):
+        """
+        Other errors on the LOCK file are not contention: waiting longer does
+        not fix a missing permission or a file system without lock support.
+        """
+        path = (tmp_path / "db").as_posix()
+        err = Exception("IO error: " + reason.format(path=path))
+        with patch.object(Rdict, "__init__", side_effect=err):
+            with pytest.raises(Exception) as exc_info:
+                RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+
+        assert isinstance(exc_info.value, RocksDBLockError) is is_contention
+
+    def test_lock_error_stays_a_partition_assignment_error(self, tmp_path):
+        """
+        The consumer always re-raises ``PartitionAssignmentError`` and never
+        passes it to ``on_consumer_error``. A lock failure during an assignment
+        must keep that route, as the raw RocksDB error did.
+        """
+        path = (tmp_path / "db").as_posix()
+        holder = RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+
+        @_wrap_assignment_errors
+        def on_assign():
+            RocksDBStorePartition(path, options=RocksDBOptions(open_max_retries=0))
+
+        try:
+            with pytest.raises(PartitionAssignmentError) as exc_info:
+                on_assign()
+        finally:
+            holder.close()
+
+        assert isinstance(exc_info.value, RocksDBLockError)

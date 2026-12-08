@@ -51,6 +51,7 @@ from ..exceptions import ChangelogFlushError, StateMigrationError
 from .exceptions import (
     IncompatibleStateStoreError,
     RocksDBCorruptedError,
+    RocksDBLockError,
     RocksDBOpenAborted,
 )
 from .metadata import (
@@ -5758,9 +5759,11 @@ class RocksDBStorePartition(StorePartition):
                         f'"{self._path}"; giving up acquiring the lock after '
                         f"{attempt} attempt(s)."
                     )
+                    self._raise_if_locked(exc, attempt)
                     raise
 
                 if self._open_max_retries <= 0 or attempt >= self._open_max_retries:
+                    self._raise_if_locked(exc, attempt)
                     raise
 
                 logger.warning(
@@ -5782,6 +5785,7 @@ class RocksDBStorePartition(StorePartition):
                             f'"{self._path}" would be exceeded by the next retry; '
                             f"giving up acquiring the lock."
                         )
+                        self._raise_if_locked(exc, attempt - 1)
                         raise
 
                 # Wait for the backoff, but bail out immediately if the
@@ -5795,6 +5799,39 @@ class RocksDBStorePartition(StorePartition):
                         ) from exc
                 else:
                     time.sleep(self._open_retry_backoff)
+
+    def _raise_if_locked(self, exc: Exception, attempts: int) -> None:
+        """
+        Raise :class:`RocksDBLockError` when ``exc`` is a failure to take the
+        store's ``LOCK`` file. Other IO errors are retried the same way, but
+        they have a different cause, so they are left unchanged.
+        """
+        # RocksDB reports a lock held by another process as "While lock file:
+        # <path>/LOCK: Resource temporarily unavailable", and a lock held by
+        # this process as "lock hold by current process, ...". Other errors on
+        # the LOCK file (no permission, read-only file system, no lock support
+        # on the file system) are not contention, and waiting does not fix them.
+        message = str(exc)
+        held_by_other_process = (
+            "While lock file" in message
+            and "Resource temporarily unavailable" in message
+        )
+        if not held_by_other_process and "lock hold by current process" not in message:
+            return
+        raise RocksDBLockError(
+            f'Cannot open the RocksDB store at "{self._path}": its LOCK file '
+            f"is still held after {attempts} attempt(s). Usually "
+            f"the previous owner of this partition has not closed the store "
+            f"yet (for example it is in a slow commit during a rebalance), or a "
+            f"second application instance uses the same state directory. "
+            f"To wait longer, increase RocksDBOptions.open_max_retries "
+            f"(open_max_retries={self._open_max_retries}) or "
+            f"RocksDBOptions.open_retry_backoff "
+            f"(open_retry_backoff={self._open_retry_backoff}). During a "
+            f"rebalance, the total time to open all stores is also limited to "
+            f"a part of max.poll.interval.ms. "
+            f"Original error: {str(exc).strip()}"
+        ) from exc
 
     def _update_changelog_offset(self, batch: WriteBatch, offset: int):
         batch.put(
