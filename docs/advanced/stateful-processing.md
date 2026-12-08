@@ -749,8 +749,7 @@ app = Application(
 
 Notes:
 
-- `max_background_jobs` and `rate_limit_bytes_per_sec` apply per store partition, because each store partition is a separate RocksDB database.
-- `rate_limit_bytes_per_sec` limits how fast RocksDB writes its files in flushes and compactions. It does not limit the reads and writes of your application. Use it with care: when a store closes (on a rebalance or at shutdown), RocksDB first writes the data that is still in memory to disk, and the rate limit also applies to that write. In our measurement with a limit of 1 MiB per second, closing a store with 20 MB of data that does not compress took 20 seconds, and data that compresses well took much less. During that time the store stays locked for the next owner. Do not set the limit much lower than `write_buffer_size` (default 64 MB) divided by the time you accept for one close. When a rate limit is set, RocksDB also sets `bytes_per_sync` to 1 MB.
+- `max_background_jobs` applies per store partition, because each store partition is a separate RocksDB database.
 - During a rebalance, the total time to open all stores is limited to half of `max.poll.interval.ms`. A larger `open_max_retries` cannot extend that limit.
 - For RocksDB settings that `RocksDBOptions` does not expose, pass `rocksdict_options_callback`. It receives the `rocksdict.Options` object after all other settings are applied:
 
