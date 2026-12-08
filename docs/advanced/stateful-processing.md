@@ -648,7 +648,18 @@ If a migration appears stalled, raise `QUIXSTREAMS_STATE_LOG_LEVEL=DEBUG` and wa
 
 ### Tuning sweep budget
 
-On partitions with a very high sustained expiration rate, the default 10,000 evictions per flush may not keep up with expiring entries. Local disk space and changelog storage will both grow even though reads remain correct — the same budget governs tombstone production to the changelog as governs local evictions. Every index-entry visit — including ghost entries left by TTL key re-stamps (a re-stamp mints a new index entry at the later expiry while the old entry becomes a ghost) — counts against this budget, bounding main-CF point-gets per flush to at most `max_evictions_per_flush`; ghosts are GC'd on each visit and converge to zero over successive sweeps. To increase the budget:
+Each flush removes expired entries from every store partition. Two options limit the work of one sweep:
+
+| Option | Default | Limits |
+|---|---|---|
+| `max_evictions_per_flush` | `150_000` | The number of expiry-index entries one store partition visits per flush |
+| `max_sweep_duration` | `None` (automatic) | The time in seconds one store partition can use for the sweep per flush |
+
+The sweep stops when it reaches one of the limits. The next flush continues from there. Reads stay correct in the meantime: an expired entry is never returned, even if it is still on disk.
+
+Every index-entry visit counts against `max_evictions_per_flush`, including ghost entries left by TTL key re-stamps (a re-stamp mints a new index entry at the later expiry while the old entry becomes a ghost). This bounds the main-CF point-gets per flush. Ghosts are removed on each visit and converge to zero over successive sweeps.
+
+At the default `commit_interval` of 5 seconds, the default budget gives a sustained eviction capacity of up to 30,000 keys per second per partition, as long as the time budget below does not stop the sweep first. If your expiration rate is higher, the state directory and the changelog grow although expiry is active. In that case, increase the budget:
 
 ```python
 from quixstreams import Application
@@ -656,16 +667,45 @@ from quixstreams.state.rocksdb.options import RocksDBOptions
 
 app = Application(
     broker_address="localhost:9092",
-    rocksdb_options=RocksDBOptions(max_evictions_per_flush=50_000),
+    rocksdb_options=RocksDBOptions(max_evictions_per_flush=500_000),
 )
 ```
 
-Larger values increase the time spent inside each `flush()` call. Start with the default and increase only if you observe the state directory growing despite active expiry.
+Larger values increase the time spent inside each `flush()` call. Both limits apply per store partition, so the work of one checkpoint is up to the limit times the number of store partitions assigned to the process.
 
-At the default `commit_interval` of 5 seconds, 10,000 evictions per flush translates to a sustained eviction capacity of roughly 2,000 keys per second per partition. If your expiration rate exceeds that, increase the budget.
+The count budget assumes fast local storage: 150,000 evictions took about one second in our measurement on a local disk. Each eviction reads one record from disk, so on slow storage the same count can take much longer. For that reason the sweeps also have a time budget.
+
+By default the budget is automatic. All store partitions of one checkpoint share 25% of the timeout that a slow commit can exceed:
+
+| Processing guarantee | Timeout | Sweep budget per checkpoint with default settings |
+|---|---|---|
+| `exactly-once` | `transaction.timeout.ms` (default 60 s) | 15 s |
+| `at-least-once` | `max.poll.interval.ms` (default 300 s) | 75 s |
+
+Only the store partitions that have expiry work in the checkpoint take a share: stores without TTL and partitions without changes do not. Each of them gets an equal share of the time that is left. One slow partition therefore cannot use the time of the others, and the time that a fast partition does not use moves to the partitions that follow. The order of the partitions rotates between checkpoints, so the largest share does not always go to the same partition. If you increase one of the timeouts, the budget grows with it.
+
+Limits of the time budget:
+
+- It is a soft limit. The sweep checks the time between two entries, so one slow read can exceed it.
+- It covers the search for expired entries. The time to write their tombstones to the changelog is not part of the share; it reduces the time that is left for the partitions that follow.
+- When partitions are revoked in a rebalance, the sweeps get no time, so the store is released quickly. Each sweep then handles one entry and continues after the rebalance. This also applies when `max_sweep_duration` is set.
+- With `ttl_changelog_tombstones=False` the sweeps run when the state is written to disk, after the Kafka commit. They get a separate budget of the same size, so that a slow producer flush cannot leave them without time.
+- The in-memory store ignores the time budget.
+
+To give each store partition a fixed limit instead, set `max_sweep_duration`:
+
+```python
+app = Application(
+    broker_address="localhost:9092",
+    rocksdb_options=RocksDBOptions(max_sweep_duration=2.0),
+)
+```
+
+A sweep always handles at least one entry of the expiry index, so expiry cannot stop completely.
 
 #### What the logs show
 
+- `TTL sweep tombstoned N expired entries ... visited=N duration=1.25s stopped_by=...` - one line per store partition and sweep. It is logged at `INFO` level when the sweep takes one second or more, or when a time limit stopped it. Other sweeps are logged at `DEBUG` level (set `QUIXSTREAMS_STATE_LOG_LEVEL=DEBUG`). `stopped_by` is `none`, `max_evictions_per_flush`, `max_sweep_duration` or `checkpoint_time_budget` (the automatic budget).
 - `Checkpoint: commit took 3.20s (sinks=0.00s, state_prepare=2.90s, producer_flush=0.10s, offsets_commit=0.15s, state_flush=0.05s)` - logged at `INFO` level when a commit takes one second or more. The sweep and the changelog writes are in `state_prepare`. With `ttl_changelog_tombstones=False` the sweep is in `state_flush`.
 - A `WARNING` when a commit takes more than half of `max.poll.interval.ms`, or when the Kafka transaction was open for more than half of `transaction.timeout.ms` (exactly-once only).
 
