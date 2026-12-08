@@ -2,7 +2,7 @@
 Compaction controls in ``RocksDBOptions``.
 
 ``to_options()`` sets a fixed list of RocksDB options. These tests cover the
-settings that limit background I/O (rate limiter, background jobs) and the
+setting that limits background I/O (background jobs) and the
 callback that lets an application adjust the ``rocksdict.Options`` object.
 """
 
@@ -27,31 +27,16 @@ def _to_options_spy(options: RocksDBOptions) -> MagicMock:
 class TestCompactionOptions:
     def test_defaults_leave_rocksdb_defaults(self):
         spy = _to_options_spy(RocksDBOptions())
-        spy.set_ratelimiter.assert_not_called()
         spy.set_max_background_jobs.assert_not_called()
-
-    def test_rate_limit_is_applied(self):
-        spy = _to_options_spy(RocksDBOptions(rate_limit_bytes_per_sec=8 * 1024 * 1024))
-        spy.set_ratelimiter.assert_called_once_with(8 * 1024 * 1024, 100_000, 10)
 
     def test_max_background_jobs_is_applied(self):
         spy = _to_options_spy(RocksDBOptions(max_background_jobs=1))
         spy.set_max_background_jobs.assert_called_once_with(1)
 
-    @pytest.mark.parametrize(
-        "kwargs",
-        [
-            {"rate_limit_bytes_per_sec": 0},
-            {"rate_limit_bytes_per_sec": -1},
-            {"max_background_jobs": 0},
-            {"max_background_jobs": -1},
-            {"rate_limit_bytes_per_sec": 1.5},
-            {"max_background_jobs": 2.0},
-        ],
-    )
-    def test_values_that_are_not_positive_ints_raise(self, kwargs):
-        with pytest.raises(ValueError, match=next(iter(kwargs))):
-            RocksDBOptions(**kwargs)
+    @pytest.mark.parametrize("value", [0, -1, 2.0])
+    def test_values_that_are_not_positive_ints_raise(self, value):
+        with pytest.raises(ValueError, match="max_background_jobs"):
+            RocksDBOptions(max_background_jobs=value)
 
     def test_callback_receives_options_last(self):
         calls = []
@@ -73,7 +58,6 @@ class TestCompactionOptions:
     def test_store_opens_and_works_with_all_controls(self, store_partition_factory):
         options = RocksDBOptions(
             open_max_retries=0,
-            rate_limit_bytes_per_sec=1024 * 1024,
             max_background_jobs=1,
             rocksdict_options_callback=lambda opts: opts.set_max_subcompactions(1),
         )
@@ -89,8 +73,7 @@ class TestOptionsCompatibility:
     def test_new_fields_are_after_the_existing_ones(self):
         """Positional arguments of earlier releases keep their meaning."""
         names = [field.name for field in dataclasses.fields(RocksDBOptions)]
-        assert names[-3:] == [
-            "rate_limit_bytes_per_sec",
+        assert names[-2:] == [
             "max_background_jobs",
             "rocksdict_options_callback",
         ]
