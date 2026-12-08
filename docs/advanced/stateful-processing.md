@@ -664,6 +664,11 @@ Larger values increase the time spent inside each `flush()` call. Start with the
 
 At the default `commit_interval` of 5 seconds, 10,000 evictions per flush translates to a sustained eviction capacity of roughly 2,000 keys per second per partition. If your expiration rate exceeds that, increase the budget.
 
+#### What the logs show
+
+- `Checkpoint: commit took 3.20s (sinks=0.00s, state_prepare=2.90s, producer_flush=0.10s, offsets_commit=0.15s, state_flush=0.05s)` - logged at `INFO` level when a commit takes one second or more. The sweep and the changelog writes are in `state_prepare`. With `ttl_changelog_tombstones=False` the sweep is in `state_flush`.
+- A `WARNING` when a commit takes more than half of `max.poll.interval.ms`, or when the Kafka transaction was open for more than half of `transaction.timeout.ms` (exactly-once only).
+
 
 ### Changelog topic configuration
 
