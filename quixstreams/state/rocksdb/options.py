@@ -134,7 +134,13 @@ class RocksDBOptions(RocksDBOptionsType):
         data after compression.
         The limit applies **per store partition** (each one is a separate
         RocksDB database), not to the whole process. Divide the throughput of
-        the storage by the number of store partitions on one process.
+        the storage by the number of store partitions that use that storage.
+        For a volume that each replica owns, count the store partitions of
+        one process. For a volume that all replicas share, count the store
+        partitions of all replicas. Example: a shared volume with 15 MiB per
+        second and 64 store partitions gives about 245_000 for each one.
+        Keep a part of the throughput for the reads and writes that this
+        limit does not cover.
         Must be strictly positive if set.
         Default - ``None`` (no rate limit, the RocksDB default).
     :param max_background_jobs: maximum number of concurrent RocksDB background
