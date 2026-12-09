@@ -5042,6 +5042,11 @@ Features:
 
   lookup = Lookup(topic, app_config=app.config)
   sdf = sdf.join_lookup(lookup, fields)
+  
+
+**Raises**:
+
+- `RuntimeError` - if the configuration consumer fails before the topic is fully read.
 
 <a id="quixstreams.dataframe.joins.lookups.quix_configuration_service.lookup.Lookup.json_field"></a>
 
@@ -5054,7 +5059,7 @@ def json_field(jsonpath: str,
                default: Any = RAISE_ON_MISSING) -> JSONField
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/dataframe/joins/lookups/quix_configuration_service/lookup.py#L137)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/dataframe/joins/lookups/quix_configuration_service/lookup.py#L142)
 
 Create a JSON field for extracting values from configuration content using JSONPath.
 
@@ -5077,7 +5082,7 @@ A JSONField instance.
 def bytes_field(type: str, default: Any = RAISE_ON_MISSING) -> BytesField
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/dataframe/joins/lookups/quix_configuration_service/lookup.py#L161)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/dataframe/joins/lookups/quix_configuration_service/lookup.py#L166)
 
 Create a bytes field for extracting binary content from configuration.
 
@@ -5098,7 +5103,7 @@ A BytesField instance.
 def cache_info() -> CacheInfo
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/dataframe/joins/lookups/quix_configuration_service/lookup.py#L395)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/dataframe/joins/lookups/quix_configuration_service/lookup.py#L411)
 
 Get information about the cache.
 
@@ -5114,11 +5119,12 @@ dict[str, int]: A dictionary containing cache information.
 #### Lookup.join
 
 ```python
-def join(fields: Mapping[str, BaseField], on: str, value: dict[str, Any],
-         key: Any, timestamp: int, headers: HeadersMapping) -> None
+def join(fields: Mapping[str, BaseField], on: Union[str, bytes],
+         value: dict[str, Any], key: Any, timestamp: int,
+         headers: HeadersMapping) -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/dataframe/joins/lookups/quix_configuration_service/lookup.py#L407)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/dataframe/joins/lookups/quix_configuration_service/lookup.py#L423)
 
 Enrich the message with configuration data from the Quix Configuration Service.
 
@@ -5129,6 +5135,10 @@ If a configuration version is not found or content retrieval fails, the correspo
 
 - `fields`: Mapping of field names to Field objects specifying how to extract and parse configuration data.
 - `on`: The key used to identify the target configuration for enrichment.
+Configuration target keys are strings, so `bytes` are decoded as UTF-8.
+Invalid bytes are replaced rather than raised on, so such a key can only
+match the `*` configuration. Any other type is matched as `str(on)`, and
+a warning is logged the first time that happens.
 - `value`: The message value to be updated with enriched configuration values.
 - `key`: The message key.
 - `timestamp`: The message timestamp, used to select the appropriate configuration version.
@@ -5173,7 +5183,7 @@ def remove(version: Optional[ConfigurationVersion],
            fields: dict[str, BaseField]) -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/dataframe/joins/lookups/quix_configuration_service/cache.py#L62)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/dataframe/joins/lookups/quix_configuration_service/cache.py#L63)
 
 Remove the cached data for the given version and fields, if present.
 
@@ -5190,7 +5200,7 @@ Remove the cached data for the given version and fields, if present.
 def info() -> CacheInfo
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/dataframe/joins/lookups/quix_configuration_service/cache.py#L75)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/dataframe/joins/lookups/quix_configuration_service/cache.py#L76)
 
 Get cache statistics.
 
@@ -6453,9 +6463,15 @@ or a ConnectionConfig object if authentication is required.
 will be passed to `confluent_kafka.Producer` as is.
 Note: values passed as arguments override values in `extra_config`.
 - `on_error`: a callback triggered when `InternalProducer.produce_row()`
-or `InternalProducer.poll()` fail`.
+or `InternalProducer.poll()` fail`, and when the broker reports a delivery
+failure for a message produced via `InternalProducer.produce_row()`
+(the callback then receives the `Row` of the failed message).
 If producer fails and the callback returns `True`, the exception
 will be logged but not propagated.
+Delivery failures of messages produced via `InternalProducer.produce()`
+(e.g. changelog messages) and of repartition and changelog topics
+never reach the callback and are raised on the next `produce()` or
+`flush()` call.
 The default callback logs an exception and returns `False`.
 - `flush_timeout`: The time the producer is waiting for all messages to be delivered.
 - `transactional`: whether to use Kafka transactions or not.
@@ -6473,13 +6489,23 @@ def produce_row(row: Row,
                 timestamp: Optional[int] = None)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_producer.py#L108)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_producer.py#L114)
 
 Serialize Row to bytes according to the Topic serialization settings
 
 and produce it to Kafka
 
 If this method fails, it will trigger the provided "on_error" callback.
+
+A delivery error reported by the broker for this message after
+it was enqueued also triggers the "on_error" callback with this Row,
+unless the topic is a changelog or repartition topic.
+If the callback returns `True`, the error is dropped; otherwise it is
+raised on the next `produce()` or `flush()` call.
+
+An error latched by an earlier message (for example a changelog
+message) is raised here directly and is never passed to the callback,
+because the current Row is not the one that failed.
 
 **Arguments**:
 
@@ -6497,7 +6523,7 @@ If this method fails, it will trigger the provided "on_error" callback.
 def poll(timeout: float = 0)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_producer.py#L148)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_producer.py#L175)
 
 Polls the producer for events and calls `on_delivery` callbacks.
 
@@ -6515,7 +6541,7 @@ If `poll()` fails, it will trigger the provided "on_error" callback
 def raise_if_broker_unavailable(timeout: float)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_producer.py#L168)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_producer.py#L195)
 
 Raise if all brokers have been unavailable for longer than ``timeout`` seconds.
 
@@ -6527,7 +6553,7 @@ Raise if all brokers have been unavailable for longer than ``timeout`` seconds.
 def purge()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_producer.py#L246)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_producer.py#L329)
 
 Purge all messages currently queued or in-flight in the producer.
 
@@ -6553,7 +6579,7 @@ still surfaces on the next checkpoint.
 def instantiated() -> bool
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_producer.py#L273)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_producer.py#L356)
 
 Whether the underlying librdkafka producer has been created (it is
 created lazily on first use). ``False`` means nothing was ever
@@ -6567,7 +6593,7 @@ produced, so teardown flushes can be skipped entirely.
 def abort_transaction(timeout: Optional[float] = None)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_producer.py#L369)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_producer.py#L452)
 
 Attempt an abort if an active transaction.
 
@@ -7169,7 +7195,7 @@ between `Application` and `StreamingDataFrame` instances.
 def store_offset(topic: str, partition: int, offset: int)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/processing/context.py#L54)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/processing/context.py#L64)
 
 Store the offset of the processed message to the checkpoint.
 
@@ -7179,6 +7205,33 @@ Store the offset of the processed message to the checkpoint.
 - `partition`: partition number
 - `offset`: message offset
 
+<a id="quixstreams.processing.context.ProcessingContext.store_offset_reset"></a>
+
+#### ProcessingContext.store\_offset\_reset
+
+```python
+def store_offset_reset(topic: str, partition: int, offset: int)
+```
+
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/processing/context.py#L74)
+
+Record a recovery seek's next offset for a successful checkpoint.
+
+This does not count as processing a message or establish a rewind offset.
+The reset remains pending until state recovery and checkpointing finish.
+
+<a id="quixstreams.processing.context.ProcessingContext.discard_offset_reset"></a>
+
+#### ProcessingContext.discard\_offset\_reset
+
+```python
+def discard_offset_reset(topic: str, partition: int)
+```
+
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/processing/context.py#L82)
+
+Forget a pending reset when its partition is revoked or lost.
+
 <a id="quixstreams.processing.context.ProcessingContext.init_checkpoint"></a>
 
 #### ProcessingContext.init\_checkpoint
@@ -7187,7 +7240,7 @@ Store the offset of the processed message to the checkpoint.
 def init_checkpoint()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/processing/context.py#L64)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/processing/context.py#L86)
 
 Initialize a new checkpoint
 
@@ -7199,7 +7252,7 @@ Initialize a new checkpoint
 def commit_checkpoint(force: bool = False, revoking: bool = False)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/processing/context.py#L80)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/processing/context.py#L105)
 
 Attempts finalizing the current Checkpoint only if the Checkpoint is "expired",
 
@@ -8008,6 +8061,9 @@ A base CSV sink that writes data from all assigned partitions to a single file.
 
 It's best to be used for local debugging.
 
+Newlines in serialized fields and the dialect's record terminator are
+written without platform newline translation.
+
 Column format:
     (key, value, timestamp, topic, partition, offset)
 
@@ -8033,6 +8089,18 @@ Hive-partitioned Parquet files, with optional REST Catalog integration.
 
 Uses quixportal for unified blob storage access (Azure, AWS S3, GCP, MinIO, local).
 
+<a id="quixstreams.sinks.core.quix_ts_datalake_sink.CatalogRegistrationError"></a>
+
+### CatalogRegistrationError
+
+```python
+class CatalogRegistrationError(RuntimeError)
+```
+
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L47)
+
+The catalog did not register files that are already in storage.
+
 <a id="quixstreams.sinks.core.quix_ts_datalake_sink.silence_chatty_loggers"></a>
 
 #### silence\_chatty\_loggers
@@ -8041,7 +8109,7 @@ Uses quixportal for unified blob storage access (Azure, AWS S3, GCP, MinIO, loca
 def silence_chatty_loggers() -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L85)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L94)
 
 Mute per-request HTTP logging from the cloud-storage SDKs used by
 this sink (Azure SDK + adlfs, botocore/boto3 + s3transfer).
@@ -8060,7 +8128,7 @@ so the framework's logging setup does not reset these levels.
 class QuixTSDataLakeSink(BatchingSink)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L99)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L108)
 
 Writes Kafka batches directly to blob storage as Hive-partitioned Parquet files,
 
@@ -8152,7 +8220,7 @@ Callback must resolve (or propagate/re-raise) the Exception.
 def s3_bucket() -> str
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L328)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L337)
 
 Get the S3 bucket name (extracted from quixportal config).
 
@@ -8165,7 +8233,7 @@ def add(value: Any, key: Any, timestamp: int, headers: Any, topic: str,
         partition: int, offset: int)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L348)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L357)
 
 Accumulate the record, then refresh the per-key last-seen
 stamp via the tracker.
@@ -8178,7 +8246,7 @@ stamp via the tracker.
 def flush()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L364)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L373)
 
 Flush the parent batch, then run a timeout check.
 
@@ -8190,7 +8258,7 @@ Flush the parent batch, then run a timeout check.
 def on_paused()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L369)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L378)
 
 Inherit parent ``on_paused()`` — do **not** touch tracker state.
 
@@ -8202,7 +8270,7 @@ Inherit parent ``on_paused()`` — do **not** touch tracker state.
 def setup()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L374)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L383)
 
 Initialize blob storage client and test connection.
 
@@ -8215,7 +8283,7 @@ Initialize blob storage client and test connection.
 def table_location() -> str
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L430)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L439)
 
 The table's folder as a full blob URI — what the catalog records as
 the table ``location``, and what every file path registered in the
@@ -8229,7 +8297,7 @@ manifest is prefixed with.
 def write(batch: SinkBatch)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L614)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L623)
 
 Write batch directly to blob storage.
 
@@ -8241,7 +8309,7 @@ Write batch directly to blob storage.
 def cleanup()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L1645)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/core/quix_ts_datalake_sink.py#L1688)
 
 Cleanup resources when sink is stopped.
 
@@ -8471,7 +8539,7 @@ Serializes a `SinkBatch` into bytes in Parquet format.
 
 Each item in the batch is converted into a dictionary with "_timestamp",
 "_key", and the keys from the message value. If the message key is in
-bytes, it is decoded to a string.
+bytes, it is decoded to a string. Other keys are converted to strings.
 
 Missing fields in messages are filled with `None` to ensure all rows
 have the same columns.
@@ -8602,7 +8670,7 @@ Serializes a `SinkBatch` into bytes in JSON Lines format.
 
 Each item in the batch is converted into a JSON object with
 "_timestamp", "_key", and "_value" fields. If the message key is
-in bytes, it is decoded to a string.
+in bytes, it is decoded to a string. Other keys are converted to strings.
 
 **Arguments**:
 
@@ -9281,7 +9349,7 @@ def flush() -> None
 
 [[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sinks/community/kinesis.py#L133)
 
-Flush all records bufferred so far.
+Flush all records buffered so far.
 
 This method sends any outstanding records that have not yet been sent
 because the batch size was less than 500. It waits for all futures to
@@ -11140,7 +11208,7 @@ Default - `None`
 class SchemaRegistryClientConfig(BaseSettings)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/models/serializers/schema_registry.py#L22)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/models/serializers/schema_registry.py#L24)
 
 Configuration required to establish the connection with a Schema Registry.
 
@@ -11168,7 +11236,7 @@ stored within the PEM as well.
 class SchemaRegistrySerializationConfig(BaseSettings)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/models/serializers/schema_registry.py#L48)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/models/serializers/schema_registry.py#L50)
 
 Configuration that instructs Serializer how to handle communication with a
 
@@ -13118,7 +13186,8 @@ A sorted list of tuples in the format `((start, end), value)`.
 def expire_all_windows(max_end_time: int,
                        step_ms: int,
                        delete: bool = True,
-                       collect: bool = False) -> Iterable[ExpiredWindowDetail]
+                       collect: bool = False,
+                       offset_ms: int = 0) -> Iterable[ExpiredWindowDetail]
 ```
 
 [[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/windowed/transaction.py#L520)
@@ -13130,6 +13199,11 @@ Get all expired windows for all prefix from RocksDB up to the specified `max_end
 - `max_end_time`: The timestamp up to which windows are considered expired, inclusive.
 - `delete`: If True, expired windows will be deleted.
 - `collect`: If True, values will be collected into windows.
+- `offset_ms`: Window ends are `offset_ms` past a multiple of `step_ms`.
+Non-zero for hopping windows whose duration is not a multiple of the step.
+If the stored "last expired" value is not such an end (it was written
+without the offset), all stored windows are checked, so the ones
+skipped before are expired too.
 
 <a id="quixstreams.state.rocksdb.windowed.transaction.WindowedRocksDBPartitionTransaction.delete_windows"></a>
 
@@ -13140,7 +13214,7 @@ def delete_windows(max_start_time: int, delete_values: bool,
                    prefix: bytes) -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/windowed/transaction.py#L592)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/windowed/transaction.py#L602)
 
 Delete windows from RocksDB up to the specified `max_start_time` timestamp.
 
@@ -13175,7 +13249,7 @@ def get_windows(start_from_ms: int,
                 backwards: bool = False) -> list[WindowDetail]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/windowed/transaction.py#L647)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/windowed/transaction.py#L657)
 
 Get all windows within the specified time range.
 
@@ -13629,6 +13703,44 @@ produces 0.53s, flush 0.004s, commit 0.27s) — a ~268x margin under a 300s
 ``max.poll.interval.ms``. The original ``10_000`` sustained only ~300
 evictions/s once checkpoints grew, which loses the race against expiry
 and lets the store grow without bound.
+- `max_sweep_duration`: time limit in seconds for the TTL sweep of one
+store partition during a single ``flush()``. It works next to
+``max_evictions_per_flush``: the sweep stops when either limit is
+reached, and the next flush continues from there. The sweep always
+handles at least one entry of the expiry index, so expiry cannot stall.
+
+``max_evictions_per_flush`` bounds the sweep by count, and each entry
+costs one read from disk. On slow or throughput-limited storage (for
+example a network filesystem) the time for that count has no upper
+bound, and the sweep runs inside the checkpoint commit: a slow sweep
+can exceed ``transaction.timeout.ms`` or ``max.poll.interval.ms``.
+Set this option to give the sweep of each store partition a fixed
+time limit. The limit applies per store partition, so the total per
+checkpoint is up to this value times the number of assigned store
+partitions. On a revoke the Application ignores it and gives the
+sweeps no time, so the store is released quickly.
+
+When it is ``None``, the Application limits the sweeps automatically:
+all store partitions of one checkpoint share a time budget of 25% of
+``transaction.timeout.ms`` (with ``processing_guarantee="exactly-once"``)
+or 25% of ``max.poll.interval.ms`` (otherwise). Each store partition
+with expiry work gets an equal share of the time that is left, so one slow partition
+cannot use the time of the others.
+Must be strictly positive if set; ``<= 0`` or NaN raises ``ValueError``
+at construction. Only meaningful for TTL-enabled stores.
+Default - ``None`` (the automatic budget of the checkpoint).
+- `max_background_jobs`: maximum number of concurrent RocksDB background
+jobs (flushes and compactions) per store partition.
+Must be strictly positive if set.
+Default - ``None`` (the RocksDB default, ``2``).
+- `rocksdict_options_callback`: a function that receives the
+``rocksdict.Options`` object after all the settings above are applied,
+and can adjust it in place. Use it for RocksDB settings that this class
+does not expose, for example
+``lambda opts: opts.set_level_zero_file_num_compaction_trigger(8)``
+or a rate limiter (``opts.set_ratelimiter(...)``).
+Settings changed here are not validated by Quix Streams.
+Default - ``None``.
 - `legacy_records_ttl`: expiry for pre-existing records when enabling
 TTL on a **populated** legacy store that already holds un-stamped
 records. When ``None`` (the default), the migration still completes:
@@ -13727,7 +13839,7 @@ Please see `rocksdict.Options` for a complete description of other options.
 def to_options() -> rocksdict.Options
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/options.py#L295)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/options.py#L352)
 
 Convert parameters to `rocksdict.Options`
 
@@ -13964,7 +14076,7 @@ Inverse of :func:`encode_index_key`.
 class RocksDBStorePartition(StorePartition)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L309)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L313)
 
 A base class to access state in RocksDB.
 
@@ -13996,7 +14108,7 @@ it will retry according to `open_max_retries` and `open_retry_backoff` options.
 def high_water_ms() -> Optional[int]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1074)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1085)
 
 Highest record event-time observed by any transaction on this
 partition since the process started, or ``None`` for cold start.
@@ -14010,7 +14122,7 @@ partition since the process started, or ``None`` for cold start.
 def max_evictions_per_flush() -> int
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1082)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1093)
 
 Cap on per-flush sweep evictions.
 
@@ -14023,7 +14135,7 @@ Cap on per-flush sweep evictions.
 def legacy_records_ttl() -> Optional[timedelta]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1087)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1098)
 
 Opt-in TTL applied to pre-existing un-stamped records when TTL is
 enabled on a populated legacy store. ``None`` = reject on populated
@@ -14038,7 +14150,7 @@ store (default); a positive ``timedelta`` = backfill in place.
 def legacy_backfill_chunk_size() -> int
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1096)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1107)
 
 Number of records re-stamped per write-batch during the backfill.
 
@@ -14051,7 +14163,7 @@ Number of records re-stamped per write-batch during the backfill.
 def ttl_changelog_tombstones() -> bool
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1101)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1112)
 
 Whether TTL evictions are produced to the changelog as tombstones
 (default ``True``) or kept local-only (``False`` — the pre-change sweep).
@@ -14066,7 +14178,7 @@ path (see :meth:`sweep_expired_into_cache`).
 def advance_high_water(timestamp: Optional[int]) -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1110)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1121)
 
 Advance the partition's high-water mark monotonically. Called by the
 transaction layer on every TTL-aware ``set`` / ``get`` that carries a
@@ -14080,7 +14192,7 @@ timestamp. Late-arriving timestamps never roll the high-water back.
 def complete_recovery() -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1456)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1467)
 
 Recovery-finalize hook. Called once by the recovery manager
 after this partition has replayed its changelog up to the high-watermark
@@ -14155,7 +14267,7 @@ stamped) changelog and resumes over exactly the remainder.
 def corroborate_adoption() -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L2823)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L2834)
 
 Adoption corroboration: a live ``state.set(..., ttl=...)`` write
 confirms a PROVISIONAL cold-heuristic adoption is genuine. Called from the
@@ -14187,7 +14299,7 @@ corroboration succeeded).
 def finalize_corroboration_teardown() -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L2862)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L2873)
 
 Deferred, post-commit-barrier teardown of a corroboration.
 
@@ -14206,7 +14318,7 @@ interrupts this step.
 def has_incomplete_ttl_migration() -> bool
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L3696)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L3707)
 
 Whether a durably-recorded legacy-TTL migration is flipped-but-unfinished
 and must be completed by :meth:`complete_recovery`. Consulted by
@@ -14265,7 +14377,7 @@ def write(cache: PartitionTransactionCache,
           batch: Optional[WriteBatch] = None)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4138)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4149)
 
 Write data to RocksDB.
 
@@ -14292,7 +14404,7 @@ attribute check.
 def main_cf_has_user_data() -> bool
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4266)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4277)
 
 Return True if the default column family already contains at least one
 entry. Used by the transaction layer at flush time to decide between
@@ -14309,7 +14421,7 @@ the empty-store flip path and the populated-store auto-backfill path.
 def flip_into_ttl_mode(batch: WriteBatch) -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4277)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4288)
 
 Atomically flip this partition into TTL mode.
 
@@ -14342,7 +14454,7 @@ def backfill_legacy_records(expires_at_ms: int,
                             skip_already_stamped: bool = True) -> int
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4308)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4319)
 
 Provably-complete backfill: census the full default-CF key list FIRST,
 
@@ -14440,7 +14552,7 @@ def get(key: bytes,
         cf_name: str = "default") -> Union[bytes, Literal[Marker.UNDEFINED]]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4759)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4770)
 
 Get a key from RocksDB.
 
@@ -14464,7 +14576,7 @@ def iter_items(lower_bound: bytes,
                cf_name: str = "default") -> Iterator[tuple[bytes, bytes]]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4776)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4787)
 
 Iterate over key-value pairs within a specified range in a column family.
 
@@ -14495,7 +14607,7 @@ An iterator yielding (key, value) tuples.
 def exists(key: bytes, cf_name: str = "default") -> bool
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4846)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4857)
 
 Check if a key is present in the DB.
 
@@ -14516,7 +14628,7 @@ Check if a key is present in the DB.
 def get_changelog_offset() -> Optional[int]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4857)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4868)
 
 Get offset that the changelog is up-to-date with.
 
@@ -14532,7 +14644,7 @@ offset or `None` if there's no processed offset yet
 def write_changelog_offset(offset: int)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4869)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4880)
 
 Write a new changelog offset to the db.
 
@@ -14551,7 +14663,7 @@ the actual data.
 def close()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4882)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4893)
 
 Close the underlying RocksDB
 
@@ -14564,7 +14676,7 @@ Close the underlying RocksDB
 def path() -> str
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4936)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4947)
 
 Absolute path to RocksDB database folder
 
@@ -14581,7 +14693,7 @@ file path
 def destroy(cls, path: str)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4944)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4955)
 
 Delete underlying RocksDB database
 
@@ -14599,7 +14711,7 @@ The database must be closed first.
 def get_column_family_handle(cf_name: str) -> ColumnFamily
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4954)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4965)
 
 Get a column family handle to pass to it WriteBatch.
 
@@ -14622,7 +14734,7 @@ instance of `rocksdict.ColumnFamily`
 def get_or_create_column_family(cf_name: str) -> Rdict
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4969)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4980)
 
 Get a column family instance.
 
@@ -14636,6 +14748,22 @@ This method will cache the CF instance to avoid creating them repeatedly.
 
 instance of `rocksdict.Rdict` for the given column family
 
+<a id="quixstreams.state.rocksdb.partition.RocksDBStorePartition.set_sweep_time_limit"></a>
+
+#### RocksDBStorePartition.set\_sweep\_time\_limit
+
+```python
+def set_sweep_time_limit(seconds: Optional[float],
+                         force: bool = False) -> None
+```
+
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L5007)
+
+Set the time limit in seconds for the next TTL sweep. It is the share
+of the checkpoint's time budget for this partition. An explicit
+``max_sweep_duration`` option takes priority over it, unless ``force``
+is set (the checkpoint does that on a revoke).
+
 <a id="quixstreams.state.rocksdb.partition.RocksDBStorePartition.sweep_expired_into_cache"></a>
 
 #### RocksDBStorePartition.sweep\_expired\_into\_cache
@@ -14646,7 +14774,7 @@ def sweep_expired_into_cache(cache: PartitionTransactionCache,
                              staged_ttl_index_keys: set[bytes]) -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L5143)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L5218)
 
 Prepare-time sweep (the changelog-tombstone ON path).
 
@@ -14724,7 +14852,7 @@ stamp / index machinery — those stores have their own retention model.
 def prepare(processed_offsets: Optional[dict[str, int]] = None) -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/transaction.py#L941)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/transaction.py#L961)
 
 Persist the counter, run the flush-time TTL detection / flip-or-reject
 
@@ -14759,10 +14887,28 @@ changelog records from it), then delegate to the parent.
 class RocksDBOpenAborted(StateError)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/exceptions.py#L13)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/exceptions.py#L15)
 
 Raised when the open-retry loop is aborted because the application is
 stopping, instead of sleeping through the remaining retries.
+
+<a id="quixstreams.state.rocksdb.exceptions.RocksDBLockError"></a>
+
+### RocksDBLockError
+
+```python
+class RocksDBLockError(StateError, PartitionAssignmentError)
+```
+
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/exceptions.py#L22)
+
+Raised when a store cannot be opened because another process still holds
+its ``LOCK`` file after all open retries.
+
+Stores are opened when partitions are assigned, so it is also a
+``PartitionAssignmentError``: the consumer always re-raises it and never
+passes it to the ``on_consumer_error`` callback, as it did with the raw
+RocksDB error before this class existed.
 
 <a id="quixstreams.state.rocksdb.timestamped"></a>
 
@@ -14897,7 +15043,7 @@ their timestamps and grace periods, then calls the parent class's
 class TimestampedStorePartition(RocksDBStorePartition)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/timestamped.py#L280)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/timestamped.py#L282)
 
 Represents a single partition within a `TimestampedStore`.
 
@@ -14915,7 +15061,7 @@ opt out of the always-on per-write TTL stamp.
 class TimestampedStore(RocksDBStore)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/timestamped.py#L324)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/timestamped.py#L326)
 
 A RocksDB-backed state store implementation that manages key-value pairs
 associated with timestamps.
@@ -16567,11 +16713,11 @@ A sorted list of tuples in the format `((start, end), value)`.
 #### WindowedPartitionTransaction.expire\_all\_windows
 
 ```python
-def expire_all_windows(
-        max_end_time: int,
-        step_ms: int,
-        delete: bool = True,
-        collect: bool = False) -> Iterable[ExpiredWindowDetail[V]]
+def expire_all_windows(max_end_time: int,
+                       step_ms: int,
+                       delete: bool = True,
+                       collect: bool = False,
+                       offset_ms: int = 0) -> Iterable[ExpiredWindowDetail[V]]
 ```
 
 [[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L435)
@@ -16586,6 +16732,7 @@ so consecutive calls may yield different results for the same "latest timestamp"
 - `max_end_time`: The timestamp up to which windows are considered expired, inclusive.
 - `delete`: If True, expired windows will be deleted.
 - `collect`: If True, values will be collected into windows.
+- `offset_ms`: Window ends are `offset_ms` past a multiple of `step_ms`.
 
 <a id="quixstreams.state.types.WindowedPartitionTransaction.delete_window"></a>
 
@@ -16595,7 +16742,7 @@ so consecutive calls may yield different results for the same "latest timestamp"
 def delete_window(start_ms: int, end_ms: int, prefix: bytes) -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L454)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L456)
 
 Delete a single window defined by start and end timestamps.
 
@@ -16614,7 +16761,7 @@ def delete_windows(max_start_time: int, delete_values: bool,
                    prefix: bytes) -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L464)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L466)
 
 Delete windows from RocksDB up to the specified `max_start_time` timestamp.
 
@@ -16640,7 +16787,7 @@ def get_windows(start_from_ms: int,
                 backwards: bool = False) -> list[WindowDetail[V]]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L481)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L483)
 
 Get all windows that start between "start_from_ms" and "start_to_ms"
 
@@ -16668,7 +16815,7 @@ def iter_windows(prefix: bytes,
                  backwards: bool = False) -> Iterator[WindowDetail[V]]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L500)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L502)
 
 Lazily iterate over the windows of `prefix`, ordered by window start.
 
@@ -16695,7 +16842,7 @@ An iterator of tuples in the format `((start, end), value, prefix)`.
 def iter_prefixes(cf_name: str = "default") -> Iterator[bytes]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L522)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L524)
 
 Yield each distinct message-key prefix present in the store, in key order.
 
@@ -16718,7 +16865,7 @@ An iterator of prefixes
 def get_partition_timestamp() -> int
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L534)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L536)
 
 Get the maximum event timestamp observed across the whole partition,
 or 0 if nothing has been observed yet.
@@ -16731,7 +16878,7 @@ or 0 if nothing has been observed yet.
 def advance_partition_timestamp(timestamp_ms: int) -> int
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L541)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L543)
 
 Monotonically raise the partition-wide watermark and return its new value.
 
@@ -16751,7 +16898,7 @@ Monotonically raise the partition-wide watermark and return its new value.
 def get_expiry_checkpoint(prefix: bytes = b"") -> Optional[int]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L550)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L552)
 
 Get the expiry cursor stored for `prefix`, or `None` when unset.
 
@@ -16770,7 +16917,7 @@ the empty prefix it is the partition-wide expiry checkpoint.
 def set_expiry_checkpoint(timestamp_ms: int, prefix: bytes = b"") -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L561)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L563)
 
 Persist the expiry cursor for `prefix`. See `get_expiry_checkpoint`.
 
@@ -16787,7 +16934,7 @@ Persist the expiry cursor for `prefix`. See `get_expiry_checkpoint`.
 def keys(cf_name: str = "default") -> Iterable[bytes]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L570)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L572)
 
 Iterate over all keys in the store.
 
@@ -16810,7 +16957,7 @@ def flush(processed_offset: Optional[int] = None,
           changelog_offset: Optional[int] = None)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L581)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L583)
 
 Flush the recent updates to the storage.
 
@@ -16829,7 +16976,7 @@ optional.
 def changelog_topic_partition() -> Optional[Tuple[str, int]]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L595)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L597)
 
 Return the changelog topic-partition for the StorePartition of this transaction.
 
@@ -16847,7 +16994,7 @@ Returns `None` if changelog_producer is not provided.
 class PartitionRecoveryTransaction(Protocol)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L609)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L611)
 
 A class for managing recovery for a StorePartition from a changelog message
 
@@ -16859,7 +17006,7 @@ A class for managing recovery for a StorePartition from a changelog message
 def flush()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L616)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/types.py#L618)
 
 Flush the recovery update to the storage.
 
@@ -18158,6 +18305,46 @@ implementation.
 
 True if key exists, False otherwise
 
+<a id="quixstreams.state.base.transaction.PartitionTransaction.set_sweep_time_limit"></a>
+
+#### PartitionTransaction.set\_sweep\_time\_limit
+
+```python
+def set_sweep_time_limit(seconds: float, force: bool = False) -> None
+```
+
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/base/transaction.py#L581)
+
+Set the time that the store can use to remove expired entries during
+
+the commit of this transaction.
+
+The checkpoint calls it before `prepare()` and again before `flush()`,
+each time with the share of its time budget for this store partition.
+Stores that do not need a limit ignore it.
+
+**Arguments**:
+
+- `seconds`: the time limit in seconds
+- `force`: when `True`, the limit also replaces a time limit from
+the store's own options. The checkpoint sets it on a revoke.
+
+<a id="quixstreams.state.base.transaction.PartitionTransaction.sweep_phase"></a>
+
+#### PartitionTransaction.sweep\_phase
+
+```python
+@property
+def sweep_phase() -> Optional[str]
+```
+
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/base/transaction.py#L596)
+
+The step of the commit in which this transaction removes expired
+entries: `"prepare"`, `"flush"`, or `None` when it removes none.
+The checkpoint divides its time budget between the transactions that
+remove entries in the same step.
+
 <a id="quixstreams.state.base.transaction.PartitionTransaction.prepare"></a>
 
 #### PartitionTransaction.prepare
@@ -18167,7 +18354,7 @@ True if key exists, False otherwise
 def prepare(processed_offsets: Optional[dict[str, int]] = None) -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/base/transaction.py#L582)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/base/transaction.py#L606)
 
 Produce changelog messages to the changelog topic for all changes accumulated
 
@@ -18194,7 +18381,7 @@ to the changelog topic.
 def flush(changelog_offset: Optional[int] = None)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/base/transaction.py#L677)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/base/transaction.py#L701)
 
 Flush the recent updates to the database.
 
@@ -19152,7 +19339,7 @@ even when no messages are flowing (idle applications).
 class BaseConsumer()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L92)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L93)
 
 <a id="quixstreams.kafka.consumer.BaseConsumer.__init__"></a>
 
@@ -19170,7 +19357,7 @@ def __init__(broker_address: Union[str, ConnectionConfig],
              extra_config: Optional[dict] = None)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L93)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L94)
 
 A wrapper around `confluent_kafka.Consumer`.
 
@@ -19209,7 +19396,7 @@ Note: values passed as arguments override values in `extra_config`.
 def raise_if_broker_unavailable(timeout: float)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L247)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L248)
 
 Raise if all brokers have been unavailable for longer than ``timeout`` seconds.
 
@@ -19234,7 +19421,7 @@ def poll(
 ) -> Optional[RawConfluentKafkaMessageProto]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L288)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L289)
 
 Consumes a single message, calls callbacks and returns events.
 
@@ -19266,7 +19453,7 @@ event or callback. None or -1 is infinite. Default: None.
 def unsubscribe()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L393)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L403)
 
 Remove current subscription.
 
@@ -19284,7 +19471,7 @@ def store_offsets(message: Optional[Message] = None,
                   offsets: Optional[List[TopicPartition]] = None)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L402)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L412)
 
 Store offsets for a message or a list of offsets.
 
@@ -19313,7 +19500,7 @@ def commit(message: Optional[Message] = None,
            asynchronous: bool = True) -> Optional[List[TopicPartition]]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L433)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L443)
 
 Commit a message or a list of offsets.
 
@@ -19347,7 +19534,7 @@ def committed(partitions: List[TopicPartition],
               timeout: Optional[float] = None) -> List[TopicPartition]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L474)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L484)
 
 Retrieve committed offsets for the specified partitions.
 
@@ -19376,7 +19563,7 @@ def get_watermark_offsets(partition: TopicPartition,
                           cached: bool = False) -> Tuple[int, int]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L492)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L502)
 
 Retrieve low and high offsets for the specified partition.
 
@@ -19409,7 +19596,7 @@ def list_topics(topic: Optional[str] = None,
                 timeout: Optional[float] = None) -> ClusterMetadata
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L518)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L528)
 
 Request metadata from the cluster.
 
@@ -19437,7 +19624,7 @@ None or -1 is infinite. Default: None
 def memberid() -> Optional[str]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L539)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L549)
 
 Return this client's broker-assigned group member id.
 
@@ -19461,7 +19648,7 @@ def offsets_for_times(partitions: List[TopicPartition],
                       timeout: Optional[float] = None) -> List[TopicPartition]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L552)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L562)
 
 Look up offsets by timestamp for the specified partitions.
 
@@ -19494,7 +19681,7 @@ None or -1 is infinite. Default: None
 def pause(partitions: List[TopicPartition])
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L578)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L588)
 
 Pause consumption for the provided list of partitions.
 
@@ -19518,7 +19705,7 @@ Does NOT affect the result of `Consumer.assignment()`.
 def resume(partitions: List[TopicPartition])
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L591)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L601)
 
 Resume consumption for the provided list of partitions.
 
@@ -19538,7 +19725,7 @@ Resume consumption for the provided list of partitions.
 def position(partitions: List[TopicPartition]) -> List[TopicPartition]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L601)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L611)
 
 Retrieve current positions (offsets) for the specified partitions.
 
@@ -19565,7 +19752,7 @@ the last consumed message + 1.
 def seek(partition: TopicPartition)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L615)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L625)
 
 Set consume position for partition to offset.
 
@@ -19593,7 +19780,7 @@ pass the offset in an `assign()` call.
 def assignment() -> List[TopicPartition]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L632)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L642)
 
 Returns the current partition assignment.
 
@@ -19614,7 +19801,7 @@ Returns the current partition assignment.
 def set_sasl_credentials(username: str, password: str)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L645)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L655)
 
 Sets the SASL credentials used for this client.
 
@@ -19637,7 +19824,7 @@ This method is applicable only to SASL PLAIN and SCRAM mechanisms.
 def incremental_assign(partitions: List[TopicPartition])
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L659)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L669)
 
 Assign new partitions.
 
@@ -19659,7 +19846,7 @@ Any additional partitions besides the ones passed during the `Consumer`
 def assign(partitions: List[TopicPartition])
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L673)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L683)
 
 Set the consumer partition assignment to the provided list of `TopicPartition` and start consuming.
 
@@ -19680,7 +19867,7 @@ Set the consumer partition assignment to the provided list of `TopicPartition` a
 def incremental_unassign(partitions: List[TopicPartition])
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L683)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L693)
 
 Revoke partitions.
 
@@ -19698,7 +19885,7 @@ Can be called outside an on_revoke callback.
 def unassign()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L693)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L703)
 
 Removes the current partition assignment and stops consuming.
 
@@ -19715,7 +19902,7 @@ Removes the current partition assignment and stops consuming.
 def close()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L702)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L712)
 
 Close down and terminate the Kafka Consumer.
 
@@ -19736,7 +19923,7 @@ see `poll()` for more info.
 def consumer_group_metadata() -> GroupMetadata
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L719)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L729)
 
 Used by the producer during consumer offset sending for an EOS transaction.
 
@@ -19751,7 +19938,7 @@ def consume(
 ) -> list[RawConfluentKafkaMessageProto]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L725)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/consumer.py#L735)
 
 Consumes a list of messages (possibly empty on timeout).
 
@@ -19768,6 +19955,21 @@ Default: `None` (infinite).
 
 ## quixstreams.kafka.exceptions
 
+<a id="quixstreams.kafka.exceptions.KafkaProducerFencedError"></a>
+
+### KafkaProducerFencedError
+
+```python
+class KafkaProducerFencedError(KafkaException)
+```
+
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/kafka/exceptions.py#L41)
+
+Raised when the transactional producer is fenced by the broker.
+
+It is a ``confluent_kafka.KafkaException`` and ``args[0]`` is the original
+``KafkaError``, so code that handles ``KafkaException`` works unchanged.
+
 <a id="quixstreams.app"></a>
 
 ## quixstreams.app
@@ -19780,7 +19982,7 @@ Default: `None` (infinite).
 class Application()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L101)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L103)
 
 The main Application class.
 
@@ -19855,7 +20057,7 @@ def __init__(
         broker_availability_timeout: float = 120.0)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L139)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L141)
 
 **Arguments**:
 
@@ -19957,7 +20159,13 @@ to poll Kafka or cannot deserialize a message.
 - `on_processing_error`: triggered when exception is raised within
 `StreamingDataFrame.process()`.
 - `on_producer_error`: triggered when `InternalProducer` fails to serialize
-or to produce a message to Kafka.
+or to produce a message to Kafka, or when Kafka reports a delivery error
+    for a message produced from a `StreamingDataFrame` (the callback
+    receives the `Row` of the failed message).
+    Delivery errors for changelog and repartition topics are never
+    passed to the callback. While a `Row` is being processed they are
+    still raised through `on_processing_error`, which may suppress
+    them.
 <br><br>***Quix Cloud Parameters***<br>
 - `quix_config_builder`: instance of `QuixKafkaConfigsBuilder` to be used
 instead of the default one.
@@ -19972,7 +20180,7 @@ instead of the default one.
 def Quix(cls, *args, **kwargs)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L471)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L481)
 
 RAISES EXCEPTION: DEPRECATED.
 
@@ -19993,7 +20201,7 @@ def topic(name: str,
           timestamp_extractor: Optional[TimestampExtractor] = None) -> Topic
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L503)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L513)
 
 Create a topic definition.
 
@@ -20065,7 +20273,7 @@ def dataframe(topic: Optional[Topic] = None,
               source: Optional[BaseSource] = None) -> StreamingDataFrame
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L583)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L593)
 
 A simple helper method that generates a `StreamingDataFrame`, which is used
 
@@ -20113,7 +20321,7 @@ to be used as an input topic.
 def stop(fail: bool = False)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L639)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L649)
 
 Stop the internal poll loop and the message processing.
 
@@ -20136,7 +20344,7 @@ to unhandled exception, and it shouldn't commit the current checkpoint.
 def get_producer(transactional: bool = False) -> Producer
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L705)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L715)
 
 Create and return a pre-configured Producer instance.
 
@@ -20175,7 +20383,7 @@ with app.get_producer() as producer:
 def get_consumer(auto_commit_enable: bool = True) -> Consumer
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L773)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L783)
 
 Create and return a pre-configured Consumer instance.
 
@@ -20226,7 +20434,7 @@ Default - True
 def clear_state()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L822)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L832)
 
 Clear the state of the application.
 
@@ -20238,7 +20446,7 @@ Clear the state of the application.
 def add_source(source: BaseSource, topic: Optional[Topic] = None) -> Topic
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L828)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L838)
 
 Add a source to the application.
 
@@ -20265,7 +20473,7 @@ def run(dataframe: Optional[StreamingDataFrame] = None,
         metadata: bool = False) -> list[dict]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L862)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L872)
 
 Start processing data from Kafka using provided `StreamingDataFrame`
 
@@ -20337,7 +20545,7 @@ Default - `False`.
 class ApplicationConfig(BaseSettings)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L1386)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L1410)
 
 Immutable object holding the application configuration
 
@@ -20358,7 +20566,7 @@ def settings_customise_sources(
 ) -> Tuple[PydanticBaseSettingsSource, ...]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L1424)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L1448)
 
 Included to ignore reading/setting values from the environment
 
@@ -20370,7 +20578,7 @@ Included to ignore reading/setting values from the environment
 def copy(**kwargs) -> "ApplicationConfig"
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L1437)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L1461)
 
 Update the application config and return a copy
 
@@ -20383,7 +20591,7 @@ def resolve_transactional_id(transactional_id: Optional[str],
                              prefix: str) -> str
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L1463)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/app.py#L1501)
 
 Utility function to resolve the transactional.id based
 on existing config and provided prefix.
@@ -20600,7 +20808,7 @@ This method will:
 class KafkaReplicatorSource(Source)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sources/core/kafka/kafka.py#L27)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sources/core/kafka/kafka.py#L28)
 
 Source implementation that replicates a topic from a Kafka broker to your application broker.
 
@@ -20650,7 +20858,7 @@ def __init__(
 ) -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sources/core/kafka/kafka.py#L56)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/sources/core/kafka/kafka.py#L57)
 
 **Arguments**:
 
@@ -20792,6 +21000,8 @@ def __init__(path: Union[str, Path],
 A base CSV source that reads data from a CSV file and produces rows
 
 to the Kafka topic in JSON format.
+
+Quoted fields preserve embedded CR, LF, and CRLF characters.
 
 **Arguments**:
 
@@ -22882,7 +23092,7 @@ True if at least one process is alive
 class BaseCheckpoint()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L67)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L151)
 
 Base class to keep track of state updates and consumer offsets and to checkpoint these
 updates on schedule.
@@ -22899,7 +23109,7 @@ Two implementations exist:
 def expired() -> bool
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L96)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L182)
 
 Returns `True` if checkpoint deadline has expired OR
 if the total number of processed offsets exceeded the "commit_every" limit
@@ -22913,7 +23123,7 @@ when it's defined.
 def store_offset(topic: str, partition: int, offset: int)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L111)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L197)
 
 Store the offset of the processed message to the checkpoint.
 
@@ -22932,7 +23142,7 @@ Store the offset of the processed message to the checkpoint.
 def close()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L138)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L226)
 
 Perform cleanup (when the checkpoint is empty) instead of committing.
 
@@ -22947,7 +23157,7 @@ Needed for exactly-once, as Kafka transactions are timeboxed.
 def commit()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L146)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L234)
 
 Commit the checkpoint.
 
@@ -22959,7 +23169,7 @@ Commit the checkpoint.
 class Checkpoint(BaseCheckpoint)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L153)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L241)
 
 Checkpoint implementation used by the application
 
@@ -22974,7 +23184,7 @@ def get_store_transaction(
         store_name: str = DEFAULT_STATE_STORE_NAME) -> PartitionTransaction
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L188)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L292)
 
 Get a PartitionTransaction for the given store, topic and partition.
 
@@ -22998,7 +23208,7 @@ instance of `PartitionTransaction`
 def close(*, revoking: bool = False)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L213)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L317)
 
 Perform cleanup (when the checkpoint is empty) instead of committing.
 
@@ -23023,7 +23233,7 @@ enough to ride out a transient coordinator blip. See
 def commit(*, revoking: bool = False)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L233)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/checkpointing/checkpoint.py#L337)
 
 Commit the checkpoint.
 
@@ -23239,7 +23449,7 @@ def poll_row(timeout: Optional[float] = None,
              buffered: bool = False) -> Union[Row, list[Row], None]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/consumer.py#L198)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/consumer.py#L225)
 
 Consumes a single message and deserialize it to Row or a list of Rows.
 
@@ -23269,7 +23479,7 @@ def trigger_backpressure(offsets_to_seek: dict[tuple[str, int], int],
                          resume_after: float)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/consumer.py#L248)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/consumer.py#L275)
 
 Pause all partitions for the certain period of time and seek the partitions
 provided in the `offsets_to_seek` dict.
@@ -23284,7 +23494,7 @@ This method is supposed to be called in case of backpressure from Sinks.
 def resume_backpressured()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/consumer.py#L294)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/consumer.py#L324)
 
 Resume consuming from assigned data partitions after the wait period has elapsed.
 
@@ -23660,7 +23870,7 @@ Only previously paused partitions are resumed.
 class InternalConsumerBuffer()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L316)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L320)
 
 <a id="quixstreams.internal_consumer.buffering.InternalConsumerBuffer.__init__"></a>
 
@@ -23670,7 +23880,7 @@ class InternalConsumerBuffer()
 def __init__(max_partition_buffer_size: int = 10000)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L317)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L321)
 
 A buffer to align messages across different topics by timestamps and consume them
 
@@ -23710,7 +23920,7 @@ to let other partitions to be consumed too.
 def assign_partitions(topic_partitions: list[TopicPartition])
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L349)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L353)
 
 Assign new partitions to the buffer.
 
@@ -23726,7 +23936,7 @@ Assign new partitions to the buffer.
 def revoke_partitions(topic_partitions: list[TopicPartition])
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L367)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L371)
 
 Drop the partitions from the buffer.
 
@@ -23744,7 +23954,7 @@ def feed(messages: Iterable[SuccessfulConfluentKafkaMessageProto],
          positions: Optional[dict[tuple[str, int], int]] = None)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L378)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L382)
 
 Feed new batch of messages to the buffer.
 
@@ -23762,7 +23972,7 @@ Feed new batch of messages to the buffer.
 def pop() -> Optional[SuccessfulConfluentKafkaMessageProto]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L410)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L414)
 
 Pop the next message from the buffer in the timestamp order.
 
@@ -23778,7 +23988,7 @@ Pop the next message from the buffer in the timestamp order.
 def pause_full() -> list[tuple[str, int]]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L423)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L427)
 
 Pause the full partition buffers and return them as a list.
 
@@ -23790,7 +24000,7 @@ Pause the full partition buffers and return them as a list.
 def resume_empty() -> list[tuple[str, int]]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L432)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L436)
 
 Resume the empty partition buffers and return them as a list.
 
@@ -23802,9 +24012,21 @@ Resume the empty partition buffers and return them as a list.
 def clear(topic: str, partition: int)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L441)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L445)
 
 Clear the buffer for the given topic partition and keep it assigned.
+
+<a id="quixstreams.internal_consumer.buffering.InternalConsumerBuffer.resume_partition"></a>
+
+#### InternalConsumerBuffer.resume\_partition
+
+```python
+def resume_partition(topic: str, partition: int)
+```
+
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L453)
+
+Clear the buffer's paused flag after its Kafka partition is resumed.
 
 <a id="quixstreams.internal_consumer.buffering.InternalConsumerBuffer.close"></a>
 
@@ -23814,7 +24036,7 @@ Clear the buffer for the given topic partition and keep it assigned.
 def close()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L449)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/internal_consumer/buffering.py#L459)
 
 Drop all partition buffers.
 
