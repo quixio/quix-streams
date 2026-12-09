@@ -435,6 +435,44 @@ produces 0.53s, flush 0.004s, commit 0.27s) — a ~268x margin under a 300s
 ``max.poll.interval.ms``. The original ``10_000`` sustained only ~300
 evictions/s once checkpoints grew, which loses the race against expiry
 and lets the store grow without bound.
+- `max_sweep_duration`: time limit in seconds for the TTL sweep of one
+store partition during a single ``flush()``. It works next to
+``max_evictions_per_flush``: the sweep stops when either limit is
+reached, and the next flush continues from there. The sweep always
+handles at least one entry of the expiry index, so expiry cannot stall.
+
+``max_evictions_per_flush`` bounds the sweep by count, and each entry
+costs one read from disk. On slow or throughput-limited storage (for
+example a network filesystem) the time for that count has no upper
+bound, and the sweep runs inside the checkpoint commit: a slow sweep
+can exceed ``transaction.timeout.ms`` or ``max.poll.interval.ms``.
+Set this option to give the sweep of each store partition a fixed
+time limit. The limit applies per store partition, so the total per
+checkpoint is up to this value times the number of assigned store
+partitions. On a revoke the Application ignores it and gives the
+sweeps no time, so the store is released quickly.
+
+When it is ``None``, the Application limits the sweeps automatically:
+all store partitions of one checkpoint share a time budget of 25% of
+``transaction.timeout.ms`` (with ``processing_guarantee="exactly-once"``)
+or 25% of ``max.poll.interval.ms`` (otherwise). Each store partition
+with expiry work gets an equal share of the time that is left, so one slow partition
+cannot use the time of the others.
+Must be strictly positive if set; ``<= 0`` or NaN raises ``ValueError``
+at construction. Only meaningful for TTL-enabled stores.
+Default - ``None`` (the automatic budget of the checkpoint).
+- `max_background_jobs`: maximum number of concurrent RocksDB background
+jobs (flushes and compactions) per store partition.
+Must be strictly positive if set.
+Default - ``None`` (the RocksDB default, ``2``).
+- `rocksdict_options_callback`: a function that receives the
+``rocksdict.Options`` object after all the settings above are applied,
+and can adjust it in place. Use it for RocksDB settings that this class
+does not expose, for example
+``lambda opts: opts.set_level_zero_file_num_compaction_trigger(8)``
+or a rate limiter (``opts.set_ratelimiter(...)``).
+Settings changed here are not validated by Quix Streams.
+Default - ``None``.
 - `legacy_records_ttl`: expiry for pre-existing records when enabling
 TTL on a **populated** legacy store that already holds un-stamped
 records. When ``None`` (the default), the migration still completes:
@@ -535,7 +573,7 @@ Please see `rocksdict.Options` for a complete description of other options.
 def to_options() -> rocksdict.Options
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/options.py#L295)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/options.py#L352)
 
 Convert parameters to `rocksdict.Options`
 
