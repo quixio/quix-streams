@@ -279,6 +279,15 @@ Only topics made using `Application.topic()` call are tracked.
 **Default** - `True`.
 - **`topic_create_timeout`** - timeout in seconds to wait for newly created topics to finalize. 
 **Default** - `60.0`.
+- **`internal_topic_prefix`** - text to prepend to generated changelog and repartition
+topic names. Include the separator in the prefix. Topics you name with `app.topic()`
+keep their original names. **Default** - `""`.
+
+For example, with `consumer_group="events"` and `internal_topic_prefix="dev-"`,
+the default state store for `orders` uses `dev-changelog__events--orders--default`.
+When `auto_create_topics=False`, provision the prefixed topics before starting the app.
+Keep the prefix stable across restarts. Changing it selects different topics and
+does not migrate the existing changelog or any pending repartition records.
 
 ## Advanced Kafka Configuration
 

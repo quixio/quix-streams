@@ -549,8 +549,9 @@ class StreamingDataFrame:
 
         `.groupby()` can only be performed once per `StreamingDataFrame` instance.
 
-        >**NOTE:** group_by generates a new topic with the `"repartition__"` prefix
-            that copies the settings of original topics.
+        >**NOTE:** When `group_by` creates a topic, it copies the original topic
+            settings. The topic name starts with `"repartition__"` by default,
+            preceded by the application's `internal_topic_prefix` if configured.
 
         Example Snippet:
 
