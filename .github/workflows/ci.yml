@@ -21,9 +21,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v6
       - name: Setup Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v6
         with:
           python-version: 3.13
       - name: Install requirements
@@ -33,7 +33,7 @@ jobs:
       - uses: pre-commit/action@v3.0.1
 
   test:
-    if: github.head_ref != 'auto/update-documentation'
+    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'auto/update-documentation') }}
     needs: lint
     permissions:
       contents: read # to fetch code (actions/checkout)
@@ -45,9 +45,9 @@ jobs:
         python: [3.11, 3.13]
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v6
       - name: Setup Python ${{ matrix.python }}
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
       - name: Install requirements
@@ -59,16 +59,16 @@ jobs:
           python -m pytest -v --log-cli-level=ERROR
 
   docs:
-    if: github.head_ref == 'auto/update-documentation'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'auto/update-documentation'
     permissions:
       contents: read
     name: Check docs
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v6
       - name: Setup Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v6
         with:
           python-version: 3.13
       - name: Install requirements
@@ -78,3 +78,21 @@ jobs:
       - name: Build docs
         run: |
           mkdocs build --strict
+
+  validation:
+    name: PR validation
+    needs: [lint, test, docs]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require lint and the applicable suite
+        env:
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+          DOCS: ${{ needs.docs.result }}
+        run: |
+          test "$LINT" = success
+          case "$TEST/$DOCS" in
+            success/skipped|skipped/success) exit 0 ;;
+            *) exit 1 ;;
+          esac
