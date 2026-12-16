@@ -9,7 +9,7 @@ from quixstreams.state.rocksdb.partition import RocksDBStorePartition
 
 
 @pytest.mark.parametrize("tombstones", [True, False])
-def test_sweep_seek_after_expiry(tmp_path, tombstones):
+def test_sweep_seek_after_expiry(tmp_path, tombstones, monkeypatch):
     options = RocksDBOptions(
         ttl_changelog_tombstones=tombstones, max_evictions_per_flush=1
     )
@@ -43,17 +43,36 @@ def test_sweep_seek_after_expiry(tmp_path, tombstones):
         assert db._sweep_start == start
         assert expiries() == [1100, 1100]
 
+        def fail_write(batch):
+            raise OSError("injected batch failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "_write", fail_write)
+            with pytest.raises(OSError, match="injected batch failure"):
+                checkpoint(1100, "tick")
+        db.close()
+        db = RocksDBStorePartition(path, options=options)
+        assert db._sweep_start == start
+        assert expiries() == [1100, 1100]
+
         checkpoint(1100, "tick")
         assert expiries() == [1100, 1200]
-        assert db._sweep_start == next(
+        first_unvisited = next(
             iter(db.get_or_create_column_family(TTL_INDEX_CF_NAME).keys())
         )
+        assert db._sweep_start == first_unvisited
+        db.close()
+        db = RocksDBStorePartition(path, options=options)
+        assert db._sweep_start == first_unvisited
         checkpoint(1100, "tick")
         assert expiries() == [1200]
         assert db._sweep_start == (1101).to_bytes(8, "big")
 
         checkpoint(950, "late")
         assert expiries() == [1050, 1200]
+        db.close()
+        db = RocksDBStorePartition(path, options=options)
+        assert db._sweep_start.startswith((1050).to_bytes(8, "big"))
         checkpoint(950, "late")  # Refresh at the same expiry during the sweep.
         assert expiries() == [1050, 1200]
         checkpoint(1100, "tick")
@@ -63,8 +82,40 @@ def test_sweep_seek_after_expiry(tmp_path, tombstones):
 
     db = RocksDBStorePartition(path, options=options)
     try:
-        assert db._sweep_start == b""
+        assert db._sweep_start == (1101).to_bytes(8, "big")
         checkpoint(1200, "next")
         assert expiries() == [1300]
+    finally:
+        db.close()
+
+
+def test_reopen_ignores_sweep_start_after_untracked_write(tmp_path):
+    path = str(tmp_path / "db")
+    options = RocksDBOptions()
+    db = RocksDBStorePartition(path, options=options)
+    try:
+        tx = db.begin()
+        tx.set(
+            key="key",
+            value=True,
+            prefix=b"test",
+            timestamp=1000,
+            ttl=timedelta(milliseconds=100),
+        )
+        tx.prepare(processed_offsets={"test": 1})
+        tx.flush(changelog_offset=1)
+        assert db._sweep_start
+
+        # Simulate an older writer inserting an earlier index entry without
+        # knowing about the persisted seek position.
+        db.get_or_create_column_family(TTL_INDEX_CF_NAME).put(
+            (900).to_bytes(8, "big") + b"ghost", b""
+        )
+    finally:
+        db.close()
+
+    db = RocksDBStorePartition(path, options=options)
+    try:
+        assert db._sweep_start == b""
     finally:
         db.close()

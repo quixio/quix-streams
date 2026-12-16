@@ -71,6 +71,7 @@ from .metadata import (
     TTL_INDEX_CF_NAME,
     TTL_MIGRATION_DONE_KEY,
     TTL_ROLLBACK_ENV_VAR,
+    TTL_SWEEP_START_KEY,
     TTL_SYSTEM_CF_NAME,
 )
 from .open_deadline import OpenDeadline
@@ -366,15 +367,15 @@ class RocksDBStorePartition(StorePartition):
         # ``getattr``: a custom options class written for an earlier release
         # does not have this field.
         self._max_sweep_duration = getattr(self._options, "max_sweep_duration", None)
-        # Time limit for the next sweep, set by the transaction from the
-        # checkpoint's time budget. Used when ``max_sweep_duration`` is not set.
-        # All committed index keys are >= this inclusive seek bound. Relearn
-        # it on open. A prepared sweep belongs only to the cache that staged
+        # All committed index keys are >= this inclusive seek bound.
+        # A prepared sweep belongs only to the cache that staged
         # its deletes, and must not keep an aborted transaction alive.
         self._sweep_start = b""
         self._prepared_sweep: Optional[
             tuple[weakref.ReferenceType[PartitionTransactionCache], bytes]
         ] = None
+        # Time limit for the next sweep, set by the transaction from the
+        # checkpoint's time budget. Used when ``max_sweep_duration`` is not set.
         self._sweep_time_limit: Optional[float] = None
         self._sweep_time_limit_forced = False
         # Uniform expiry for the pre-existing records of a POPULATED legacy
@@ -3023,6 +3024,7 @@ class RocksDBStorePartition(StorePartition):
         meta_batch.delete(TTL_ENABLED_KEY, metadata_handle)
         meta_batch.delete(STATE_FORMAT_VERSION_KEY, metadata_handle)
         meta_batch.delete(TTL_HIGH_WATER_KEY, metadata_handle)
+        meta_batch.delete(TTL_SWEEP_START_KEY, metadata_handle)
         meta_batch.delete(TTL_ADOPT_PENDING_KEY, metadata_handle)
         self._write(meta_batch)
         # The flag is gone from disk. Keep the memo honest so a later re-flip of
@@ -4265,6 +4267,22 @@ class RocksDBStorePartition(StorePartition):
         # It may be None if changelog topics are disabled
         if changelog_offset is not None:
             self._update_changelog_offset(batch=batch, offset=changelog_offset)
+        if self.uses_ttl_stamps and not prefilled:
+            # Late writes and same-stamp refreshes can repopulate the range
+            # cleared by this sweep. Include the earliest such key next time.
+            if staged_ttl_index_keys:
+                next_start = min(next_start, min(staged_ttl_index_keys))
+            if next_start:
+                # One sequence number per operation, including this final put.
+                # Any later raw write (replay, rebuild, older library) invalidates
+                # the hint on reopen without needing a second write or a delete.
+                sequence = self._db.latest_sequence_number() + len(batch) + 1
+                batch.put(
+                    TTL_SWEEP_START_KEY,
+                    int_to_bytes(sequence) + next_start,
+                    self.get_column_family_handle(METADATA_CF_NAME),
+                )
+
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 'Flushing state changes to the disk path="%s" '
@@ -4276,10 +4294,6 @@ class RocksDBStorePartition(StorePartition):
 
         self._write(batch)
         if self.uses_ttl_stamps and not prefilled:
-            # Late writes and same-stamp refreshes can repopulate the range
-            # cleared by this sweep. Include the earliest such key next time.
-            if staged_ttl_index_keys:
-                next_start = min(next_start, min(staged_ttl_index_keys))
             self._sweep_start = next_start
         if self.uses_ttl_stamps:
             # The batch committed, so any flip flag it carried — the one staged
@@ -5560,6 +5574,17 @@ class RocksDBStorePartition(StorePartition):
             )
             return
         self._high_water_ms = loaded
+
+        # Missing or stale hints only cost a full initial seek. Never seek
+        # beyond the first timestamp that could still be in the future.
+        hint = cast(Optional[bytes], metadata_cf.get(TTL_SWEEP_START_KEY))
+        if (
+            hint is not None
+            and len(hint) >= 16
+            and int_from_bytes(hint[:8]) == self._db.latest_sequence_number()
+            and hint[8:] <= int_to_bytes(loaded + 1)
+        ):
+            self._sweep_start = hint[8:]
 
     def _normalize_replay_value(self, value: bytes) -> tuple[bytes, int]:
         """
