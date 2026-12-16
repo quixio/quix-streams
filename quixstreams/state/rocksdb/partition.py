@@ -371,6 +371,7 @@ class RocksDBStorePartition(StorePartition):
         # A prepared sweep belongs only to the cache that staged
         # its deletes, and must not keep an aborted transaction alive.
         self._sweep_start = b""
+        self._sweep_sequence: Optional[int] = None
         self._prepared_sweep: Optional[
             tuple[weakref.ReferenceType[PartitionTransactionCache], bytes]
         ] = None
@@ -4246,6 +4247,7 @@ class RocksDBStorePartition(StorePartition):
                 self.get_column_family_handle(METADATA_CF_NAME),
             )
 
+        sequence = None
         next_start = self._sweep_start
         if self._prepared_sweep and self._prepared_sweep[0]() is cache:
             next_start = self._prepared_sweep[1]
@@ -4272,11 +4274,16 @@ class RocksDBStorePartition(StorePartition):
             # cleared by this sweep. Include the earliest such key next time.
             if staged_ttl_index_keys:
                 next_start = min(next_start, min(staged_ttl_index_keys))
+            # A direct CF write between prepare and flush may have inserted
+            # an earlier key. Never certify an old scan with a newer sequence.
+            current_sequence = self._db.latest_sequence_number()
+            if self._sweep_sequence != current_sequence:
+                next_start = b""
             if next_start:
                 # One sequence number per operation, including this final put.
                 # Any later raw write (replay, rebuild, older library) invalidates
                 # the hint on reopen without needing a second write or a delete.
-                sequence = self._db.latest_sequence_number() + len(batch) + 1
+                sequence = current_sequence + len(batch) + 1
                 batch.put(
                     TTL_SWEEP_START_KEY,
                     int_to_bytes(sequence) + next_start,
@@ -4295,6 +4302,7 @@ class RocksDBStorePartition(StorePartition):
         self._write(batch)
         if self.uses_ttl_stamps and not prefilled:
             self._sweep_start = next_start
+            self._sweep_sequence = sequence
         if self.uses_ttl_stamps:
             # The batch committed, so any flip flag it carried — the one staged
             # by a flush-time flip, or the re-assert above — is now durable.
@@ -4800,6 +4808,7 @@ class RocksDBStorePartition(StorePartition):
         # Raw batches (including replay and rebuilds) may insert anywhere.
         # Only write() knows enough to restore a tighter bound after commit.
         self._sweep_start = b""
+        self._sweep_sequence = None
         self._prepared_sweep = None
         self._db.write(batch)
 
@@ -5105,6 +5114,26 @@ class RocksDBStorePartition(StorePartition):
             stopped_by,
         )
 
+    def _sweep_index_keys(
+        self, index_cf: Rdict, read_opt: ReadOptions
+    ) -> Iterator[bytes]:
+        # Direct column-family writes bypass _write(). If the database has
+        # changed since the last checkpoint, scan from the beginning.
+        sequence = self._db.latest_sequence_number()
+        if sequence != self._sweep_sequence:
+            self._sweep_start = b""
+            self._prepared_sweep = None
+        self._sweep_sequence = sequence
+
+        # Rdict.items() hides iterator errors as normal exhaustion. Only
+        # advance to the cutoff after a successful seek and complete scan.
+        iterator = index_cf.iter(read_opt)
+        iterator.seek(self._sweep_start)
+        while iterator.valid():
+            yield iterator.key()
+            iterator.next()
+        iterator.status()
+
     def _run_sweep(
         self,
         batch: WriteBatch,
@@ -5169,15 +5198,11 @@ class RocksDBStorePartition(StorePartition):
         stopped_by = "none"
         started_at = time.monotonic()
         deadline, time_limit_name = self._sweep_deadline(started_at)
-        iterator: Iterator[tuple[bytes, bytes]] = cast(
-            Iterator[tuple[bytes, bytes]],
-            index_cf.items(from_key=self._sweep_start, read_opt=read_opt),
-        )
         # The budget counts every index-entry VISIT (ghost or genuine), not
         # just evictions, so a store dense with refresh-minted ghost index entries
         # cannot pay more than ``budget`` main-CF point-gets per sweep. Convergent:
         # ghosts shrink each sweep until none remain and cease consuming budget.
-        for index_key, _ in iterator:
+        for index_key in self._sweep_index_keys(index_cf, read_opt):
             # A budget or deadline break leaves this key unprocessed.
             next_start = index_key
             if visited >= budget:
@@ -5322,13 +5347,9 @@ class RocksDBStorePartition(StorePartition):
         stopped_by = "none"
         started_at = time.monotonic()
         deadline, time_limit_name = self._sweep_deadline(started_at)
-        iterator: Iterator[tuple[bytes, bytes]] = cast(
-            Iterator[tuple[bytes, bytes]],
-            index_cf.items(from_key=self._sweep_start, read_opt=read_opt),
-        )
         # Budget counts every index-entry visit (ghost or genuine), bounding
         # main-CF point-gets to <= budget per sweep (parity with _run_sweep).
-        for index_key, _ in iterator:
+        for index_key in self._sweep_index_keys(index_cf, read_opt):
             # A budget or deadline break leaves this key unprocessed.
             next_start = index_key
             if visited >= budget:
@@ -5585,6 +5606,7 @@ class RocksDBStorePartition(StorePartition):
             and hint[8:] <= int_to_bytes(loaded + 1)
         ):
             self._sweep_start = hint[8:]
+            self._sweep_sequence = int_from_bytes(hint[:8])
 
     def _normalize_replay_value(self, value: bytes) -> tuple[bytes, int]:
         """
