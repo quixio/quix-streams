@@ -45,7 +45,7 @@ from .platforms.quix import (
 )
 from .platforms.quix.env import QUIX_ENVIRONMENT
 from .processing import ProcessingContext
-from .processing.watermarking import WatermarkManager, WatermarkMessage
+from .processing.watermarking import IdleAdvance, WatermarkManager, WatermarkMarker
 from .runtracker import RunTracker
 from .sinks import SinkManager
 from .sources import BaseSource, SourceException, SourceManager
@@ -156,6 +156,8 @@ class Application:
         broker_availability_timeout: float = 120.0,
         watermarking_default_assignor_enabled: bool = True,
         watermarking_interval: float = 1.0,
+        watermarking_idle_timeout: float = 30.0,
+        watermarking_idle_advance: IdleAdvance = "tick",
     ):
         """
         :param broker_address: Connection settings for Kafka.
@@ -236,8 +238,23 @@ class Application:
             is called for each main StreamingDataFrame.
             Default - `True`.
 
-        :param watermarking_interval: how often to emit watermarks updates for assigned partitions (in seconds).
+        :param watermarking_interval: how often to re-evaluate the watermarks
+            of the assigned partitions and to pass them through the StreamingDataFrames
+            and to the repartition topics (in seconds).
             Default - `1.0`s.
+        :param watermarking_idle_timeout: for how long a topic partition must have
+            nothing left to read to be considered idle (in seconds).
+            Idle partitions do not hold back the watermark of the partitions they are
+            processed together with, nor the watermarks downstream of `group_by()`.
+            A partition with unread messages is never idle.
+            Default - `30.0`s.
+        :param watermarking_idle_advance: what to do with the watermark when all
+            inputs it depends on are idle.
+            `"tick"` - advance the watermark with the wall-clock time, so the open
+            windows are closed when the data stops flowing. The records that arrive
+            later with the older timestamps are treated as late.
+            `"hold"` - keep the watermark where it is until new data arrives.
+            Default - `"tick"`.
 
         <br><br>***Error Handlers***<br>
         To handle errors, `Application` accepts callbacks triggered when
@@ -402,8 +419,9 @@ class Application:
         self._dataframe_registry = DataFrameRegistry()
         self._watermark_manager = WatermarkManager(
             producer=self._producer,
-            topic_manager=self._topic_manager,
             interval=watermarking_interval,
+            idle_timeout=watermarking_idle_timeout,
+            idle_advance=watermarking_idle_advance,
         )
         self._processing_context = ProcessingContext(
             commit_interval=self._config.commit_interval,
@@ -940,15 +958,16 @@ class Application:
         producer_poll_timeout = self._config.producer_poll_timeout
         watermark_manager = self._watermark_manager
 
-        # Set the topics to be tracked by the Watermark manager.
-        watermark_manager.set_topics(topics=self._dataframe_registry.consumer_topics)
+        # Tell the Watermark manager which topics are processed together
+        # and which of them feed the repartition topics.
+        watermark_manager.configure(
+            topic_groups=self._dataframe_registry.topic_groups,
+            repartitions=self._dataframe_registry.repartitions,
+        )
+        process_watermarks = self._process_watermarks
 
         consumer.subscribe(
-            topics=self._dataframe_registry.consumer_topics
-            + changelog_topics
-            + [
-                self._watermark_manager.watermarks_topic
-            ],  # TODO: We subscribe here because otherwise it can't deserialize a message. Maybe it's time to split poll() and deserialization
+            topics=self._dataframe_registry.consumer_topics + changelog_topics,
             on_assign=self._on_assign,
             on_revoke=self._on_revoke,
             on_lost=self._on_lost,
@@ -968,6 +987,7 @@ class Application:
                 # Serve producer callbacks
                 producer.poll(producer_poll_timeout)
                 process_message(dataframes_composed)
+                process_watermarks(dataframes_composed)
                 processing_context.commit_checkpoint()
                 consumer.resume_backpressured()
                 source_manager.raise_for_error()
@@ -979,8 +999,6 @@ class Application:
                         self._broker_availability_timeout
                     )
                 printer.print()
-                if watermark_manager.produce():
-                    processing_context.checkpoint.mark_watermarks_produced()
                 run_tracker.update_status()
 
         logger.info("Stopping the application")
@@ -1037,41 +1055,17 @@ class Application:
             first_row.offset,
         )
 
-        if topic_name == self._watermark_manager.watermarks_topic.name:
-            watermark = self._watermark_manager.receive(
-                message=cast(WatermarkMessage, first_row.value)
+        if type(first_row.value) is WatermarkMarker:
+            # The message is a watermark written to the repartition topic
+            # by one of the upstream partitions.
+            # Record it and store the offset to commit it with the checkpoint.
+            self._watermark_manager.receive(
+                topic=topic_name, partition=partition, marker=first_row.value
             )
-            if watermark is None:
-                return
-
-            data_topics = self._topic_manager.non_changelog_topics
-            data_tps = [
-                tp for tp in self._consumer.assignment() if tp.topic in data_topics
-            ]
-            for tp in data_tps:
-                logger.info(
-                    f"Process watermark {format_timestamp(watermark)}. "
-                    f"topic={tp.topic} partition={tp.partition} timestamp={watermark}"
-                )
-                # Create a MessageContext to process a watermark update
-                # for each assigned TP
-                watermark_ctx = MessageContext(
-                    topic=tp.topic,
-                    partition=tp.partition,
-                    offset=None,
-                    size=0,
-                )
-                context = copy_context()
-                context.run(set_message_context, watermark_ctx)
-                # Execute StreamingDataFrame in a context
-                context.run(
-                    dataframe_composed[tp.topic],
-                    value=None,
-                    key=None,
-                    timestamp=watermark,
-                    headers=[],
-                    is_watermark=True,
-                )
+            self._processing_context.store_offset(
+                topic=topic_name, partition=partition, offset=offset or 0
+            )
+            self._run_tracker.set_message_consumed(False)
             return
 
         for row in rows:
@@ -1114,6 +1108,55 @@ class Application:
         if self._on_message_processed is not None:
             self._on_message_processed(topic_name, partition, offset or 0)
 
+    def _process_watermarks(self, dataframe_composed: dict[str, VoidExecutor]):
+        """
+        Re-evaluate the watermarks of the assigned partitions on a timer.
+
+        The advanced watermarks are passed through the StreamingDataFrames
+        of their partitions (e.g. to close the windows), and then they are written
+        to the repartition topics downstream.
+        """
+        watermark_manager = self._watermark_manager
+        if not watermark_manager.due():
+            return
+
+        # Find out which partitions have nothing left to read
+        idle_since = self._consumer.idle_since
+        for topic, partition in watermark_manager.partitions:
+            watermark_manager.set_idle_since(
+                topic=topic,
+                partition=partition,
+                idle_since=idle_since(topic=topic, partition=partition),
+            )
+
+        for topic, partition, watermark in watermark_manager.advance():
+            logger.debug(
+                f"Process watermark {format_timestamp(watermark)}. "
+                f"topic={topic} partition={partition} timestamp={watermark}"
+            )
+            watermark_ctx = MessageContext(
+                topic=topic,
+                partition=partition,
+                offset=None,
+                size=0,
+            )
+            context = copy_context()
+            context.run(set_message_context, watermark_ctx)
+            # Execute StreamingDataFrame in a context
+            context.run(
+                dataframe_composed[topic],
+                value=None,
+                key=None,
+                timestamp=watermark,
+                headers=[],
+                is_watermark=True,
+            )
+
+        if watermark_manager.produce_markers():
+            # Make sure the checkpoint with the markers is committed
+            # even if no messages are processed.
+            self._processing_context.checkpoint.mark_watermarks_produced()
+
     def _on_assign(self, _, topic_partitions: List[TopicPartition]):
         """
         Assign new topic partitions to consumer and state.
@@ -1132,22 +1175,7 @@ class Application:
         self._source_manager.start_sources()
 
         # Assign partitions manually to pause the changelog topics
-        watermarks_partitions = [
-            TopicPartition(
-                topic=self._watermark_manager.watermarks_topic.name, partition=i
-            )
-            for i in range(
-                self._watermark_manager.watermarks_topic.broker_config.num_partitions
-                or 1
-            )
-        ]
-        # TODO: The set is used because the watermark tp can already be present in the "topic_partitions"
-        #  because we use `subscribe()` earlier. Fix the mess later.
-        # TODO: Also, how to avoid reading the whole WM topic on each restart?
-        #  We really need only the most recent data
-        #  Is it fine to read it from the end? The active partitions must still publish something.
-        #  Or should we commit it?
-        self._consumer.assign(list(set(topic_partitions + watermarks_partitions)))
+        self._consumer.assign(topic_partitions)
 
         # Pause changelog topic+partitions immediately after assignment
         changelog_topics = {t.name for t in self._topic_manager.changelog_topics_list}
@@ -1158,6 +1186,7 @@ class Application:
         data_tps = [tp for tp in topic_partitions if tp.topic in data_topics]
 
         for tp in data_tps:
+            self._watermark_manager.on_assign(topic=tp.topic, partition=tp.partition)
             self._assign_state_partitions(topic=tp.topic, partition=tp.partition)
 
         self._run_tracker.timeout_refresh()

@@ -91,6 +91,12 @@ class ProcessingContext:
                 logger.debug(f"Committing a checkpoint; forced={force}")
                 start = time.monotonic()
                 self.checkpoint.commit()
+                if self.consumer.backpressured_tps:
+                    # The checkpoint is not committed because of the sink backpressure,
+                    # and the partitions are rewound to the previous checkpoint.
+                    # The watermarks must be tracked anew to never get ahead
+                    # of the data that is going to be processed again.
+                    self.watermark_manager.reset()
                 elapsed = round(time.monotonic() - start, 2)
                 logger.debug(
                     f"Committed a checkpoint; forced={force}, time_elapsed={elapsed}s"

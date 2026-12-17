@@ -26,6 +26,7 @@ class DataFrameRegistry:
         self._repartition_origins: set[str] = set()
         self._topics_to_stream_ids: dict[str, set[str]] = {}
         self._stream_ids_to_topics: dict[str, set[str]] = {}
+        self._repartitions: list[tuple[Topic, list[Topic]]] = []
         self._requires_time_alignment = False
 
     @property
@@ -42,6 +43,39 @@ class DataFrameRegistry:
         :return: a list of Topics a consumer should subscribe to.
         """
         return self._topics
+
+    @property
+    def repartitions(self) -> list[tuple[Topic, list[Topic]]]:
+        """
+        :return: a list of `(<repartition topic>, <upstream topics>)` tuples
+            for each repartition topic the application writes to and consumes from.
+        """
+        return self._repartitions
+
+    @property
+    def topic_groups(self) -> list[list[str]]:
+        """
+        Group the consumed topics that are processed together by the same
+        StreamingDataFrames (e.g. when they are concatenated or joined).
+
+        Partitions with the same number of the topics in one group share
+        the state and the event time.
+
+        :return: a list of groups, where each group is a sorted list of topic names.
+        """
+        consumed = {topic.name for topic in self._topics}
+        groups: dict[str, set[str]] = {name: {name} for name in consumed}
+        for stream_topics in self._stream_ids_to_topics.values():
+            linked = [name for name in stream_topics if name in consumed]
+            if len(linked) < 2:
+                continue
+            merged: set[str] = set()
+            for name in linked:
+                merged |= groups[name]
+            for name in merged:
+                groups[name] = merged
+        unique = {id(group): group for group in groups.values()}
+        return sorted(sorted(group) for group in unique.values())
 
     def register_root(
         self,
@@ -104,6 +138,9 @@ class DataFrameRegistry:
                     "either from using the same column or name parameter; "
                     "adjust by setting a unique name with `SDF.group_by(name=<NAME>)` "
                 )
+            # Remember which topics feed the repartition topic.
+            # Their partitions write watermarks to it.
+            self._repartitions.append((new_sdf.topics[0], list(source_sdf.topics)))
 
     def compose_all(self, sink: Optional[StreamSink] = None) -> dict[str, VoidExecutor]:
         """

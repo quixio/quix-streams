@@ -290,6 +290,10 @@ class PartitionBufferGroup:
         if buffer := self._partition_buffers.get(topic):
             buffer.clear()
 
+    def has_messages(self, topic: str) -> bool:
+        buffer = self._partition_buffers.get(topic)
+        return buffer is not None and not buffer.empty()
+
 
 class InternalConsumerBuffer:
     def __init__(self, max_partition_buffer_size: int = 10000):
@@ -414,6 +418,14 @@ class InternalConsumerBuffer:
         partition_group = self._partition_groups.get(partition)
         if partition_group is not None:
             partition_group.clear(topic)
+
+    def has_messages(self, topic: str, partition: int) -> bool:
+        """
+        Check if the buffer holds messages of the given topic partition
+        that are not passed to the application yet.
+        """
+        partition_group = self._partition_groups.get(partition)
+        return partition_group is not None and partition_group.has_messages(topic)
 
     def close(self):
         """

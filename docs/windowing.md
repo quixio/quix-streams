@@ -25,11 +25,11 @@ There are two types of time in streaming systems:
     In Quix Streams, **windows always use event time**.
     The event time is obtained from the timestamps of incoming Kafka messages.
 
-    Every windowed aggregation tracks the event time for each **message key**.  
-    It stores the **maximum observed timestamp** for each **message key**, and
-    this timestamp is used as a current time in the stream.
+    The application tracks the event time for each **topic partition** as a **watermark**:
+    a timestamp below which no more events are expected.
 
-    The maximum observed timestamp is used to determine whether the incoming event is late or on-time.  
+    The watermark is used to close the windows and to determine whether the incoming event is late or on-time.  
+    See [How windows are closed](#how-windows-are-closed) for more details.  
     See [Lateness and Out-of-Order Processing](#lateness-and-out-of-order-processing) for more info about lateness.
     
  
@@ -722,12 +722,72 @@ sdf = sdf.tumbling_window(timedelta(seconds=10)).agg(value=Sum()).final()
 # -> Timestamp=10001, value=1 -> emit {"start": 0, "end": 10000, "value": 2}, because the time has progressed beyond the window end. 
 ```
 
-`.final()` mode makes the window wait until the maximum observed timestamp for the topic partition passes the window end before emitting.
+`.final()` mode makes the window wait until the watermark of the topic partition passes the window end (plus the grace period) before emitting.
+See [How windows are closed](#how-windows-are-closed) for more details.
 
 Emitting final results provides unique and complete values per window interval, but it adds some latency.
 Also, specifying a grace period using `grace_ms` will increase the latency, because the window now needs to wait for potential out-of-order events.
 
 You can use `final()` mode when some latency is allowed, but the emitted results must be complete and unique.
+
+## How windows are closed
+
+Windows are closed by **watermarks**. 
+A watermark is a timestamp that tells that no more events with lower timestamps are expected.  
+When the watermark passes the end of the window plus its grace period, the window is closed, and its final result is emitted.
+
+Each topic partition has its own watermark, and the application re-evaluates the watermarks on a timer (once per second by default, see `watermarking_interval`).
+
+**How the watermark is determined:**
+
+- For a partition of an input topic, the watermark is the highest event timestamp read from this partition so far.  
+  It never depends on the other partitions: a partition without data does not delay the windows of the other partitions.
+- After `StreamingDataFrame.group_by()`, each partition of the repartition topic receives records from all partitions of the input topic.  
+  The application reads each input partition in long runs, so the records of one input partition may be far ahead in time of the records another input partition is yet to send.  
+  To keep the windows open until all of these records arrive, each input partition writes its watermark into the repartition topic right after the records it has produced, and the watermark after `group_by()` is the **minimum** across the watermarks of all input partitions.  
+  The timestamps of the records in the repartition topic do not move the watermark.
+- When StreamingDataFrames are concatenated or joined, the watermark is the minimum across the partitions with the same number of the topics processed together.
+
+!!! warning
+
+    Always call `StreamingDataFrame.set_timestamp()` **before** `StreamingDataFrame.group_by()`.  
+    
+    If the timestamps are changed after `group_by()`, the watermarks of the input partitions do not describe them anymore. 
+    In this case the application falls back to the timestamps observed in the repartition topic, and the records of the slower input partitions may be treated as late.
+
+### Idle partitions
+
+A partition that has been read to the end and has received nothing new for `watermarking_idle_timeout` seconds (30 seconds by default) is considered **idle**.  
+Idle partitions do not hold back the watermarks that depend on them, i.e. the watermarks after `group_by()` and the watermarks of the concatenated or joined topics.
+
+A partition with unread messages is never idle, no matter how long it waits for its turn to be processed.
+
+When an idle partition receives new data, it becomes active again. 
+The events with timestamps below the already advanced watermark are treated as late.
+
+### Closing windows when the data stops
+
+The event time cannot advance without new events, so the last windows would stay open when the data stops flowing.  
+The `watermarking_idle_advance` parameter of the `Application` controls what happens when all partitions the watermark depends on are idle:
+
+- `"tick"` (default) - the watermark advances with the wall-clock time, starting from its last value. The last windows get closed as if the time in the stream kept going.  
+  The events that arrive later with the timestamps below the watermark are treated as late.
+- `"hold"` - the watermark stays where it is until new data arrives, and the last windows remain open.
+
+```python
+from quixstreams import Application
+
+app = Application(
+    broker_address="localhost:9092",
+    # How often the watermarks are re-evaluated
+    watermarking_interval=1.0,
+    # For how long a partition must have nothing to read to be considered idle
+    watermarking_idle_timeout=30.0,
+    # What to do when all partitions the watermark depends on are idle
+    watermarking_idle_advance="tick",
+)
+```
+
 
 ## Transforming the result of a windowed aggregation
 Windowed aggregations return aggregated results in the following format/schema:

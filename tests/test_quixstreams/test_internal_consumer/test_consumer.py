@@ -269,74 +269,6 @@ class TestInternalConsumer:
             )
         )
 
-    def test_trigger_backpressure_pauses_and_resumes_watermarks_topic(
-        self, topic_manager_factory, internal_consumer
-    ):
-        """
-        Test that watermarks topics are paused during backpressure
-        (along with data topics but not changelog topics),
-        and properly resumed when backpressure is lifted.
-        """
-        topic_manager = topic_manager_factory()
-        data_topic = topic_manager.topic(
-            name=str(uuid.uuid4()),
-            create_config=TopicConfig(num_partitions=1, replication_factor=1),
-        )
-        # Create a changelog topic
-        changelog = topic_manager.changelog_topic(
-            stream_id=data_topic.name,
-            store_name="default",
-            config=data_topic.broker_config,
-        )
-        # Create a watermarks topic
-        watermarks = topic_manager.watermarks_topic()
-        offset_to_seek = 999
-
-        internal_consumer.subscribe([data_topic, changelog, watermarks])
-        while not internal_consumer.assignment():
-            internal_consumer.poll(0.1)
-
-        # Trigger backpressure with immediate resume (resume_after=0)
-        with patch.object(InternalConsumer, "pause") as pause_mock:
-            internal_consumer.trigger_backpressure(
-                resume_after=0,  # Allow immediate resume for testing
-                offsets_to_seek={(data_topic.name, 0): offset_to_seek},
-            )
-
-        # Verify data topic and watermarks topic are paused, but not changelog
-        paused_topics = {
-            call.kwargs["partitions"][0].topic for call in pause_mock.call_args_list
-        }
-        assert data_topic.name in paused_topics
-        assert watermarks.name in paused_topics
-        assert changelog.name not in paused_topics
-
-        # Verify they're marked as backpressured
-        assert (
-            TopicPartition(topic=data_topic.name, partition=0)
-            in internal_consumer.backpressured_tps
-        )
-        assert (
-            TopicPartition(topic=watermarks.name, partition=0)
-            in internal_consumer.backpressured_tps
-        )
-
-        # Test resuming
-        with patch.object(InternalConsumer, "resume") as resume_mock:
-            internal_consumer.resume_backpressured()
-
-        # Verify both data topic and watermarks topic are resumed
-        resumed_topics = {
-            call.kwargs["partitions"][0].topic for call in resume_mock.call_args_list
-        }
-        assert data_topic.name in resumed_topics
-        assert watermarks.name in resumed_topics
-        # Ensure changelog was never resumed (it was never paused)
-        assert changelog.name not in resumed_topics
-
-        # Verify backpressured set is cleared
-        assert len(internal_consumer.backpressured_tps) == 0
-
     def test_resume_backpressured_nothing_paused(
         self, internal_consumer, topic_manager_factory
     ):
@@ -442,3 +374,138 @@ class TestInternalConsumer:
         assert rows[1].timestamp == messages[2].timestamp
         assert rows[2].timestamp == messages[3].timestamp
         assert rows[3].timestamp == messages[1].timestamp
+
+
+class TestInternalConsumerIdleSince:
+    """
+    Detection of the partitions that have nothing left to read.
+    """
+
+    def _wait_for_assignment(self, consumer: InternalConsumer):
+        timeout = Timeout()
+        while timeout:
+            consumer.poll(0.1)
+            if consumer.assignment():
+                return
+
+    def test_end_of_partition_event_is_not_returned(
+        self, internal_consumer_factory, topic_json_serdes_factory
+    ):
+        topic = topic_json_serdes_factory()
+        with internal_consumer_factory(auto_offset_reset="earliest") as consumer:
+            consumer.subscribe([topic])
+            # The partition is empty: the client reports its end,
+            # but neither `poll()` nor `consume()` return this event.
+            timeout = Timeout()
+            while timeout:
+                assert consumer.poll(0.1) is None
+                assert consumer.consume(num_messages=10, timeout=0.1) == []
+                assert consumer.poll_row(0.1) is None
+                if consumer.idle_since(topic=topic.name, partition=0) is not None:
+                    break
+
+    def test_idle_since_unread_messages(
+        self,
+        internal_consumer_factory,
+        topic_json_serdes_factory,
+        producer,
+        producer_factory,
+    ):
+        topic = topic_json_serdes_factory()
+        total = 5
+        with producer:
+            for _ in range(total):
+                producer.produce(topic=topic.name, key=b"key", value=b'{"a":1}')
+
+        with internal_consumer_factory(auto_offset_reset="earliest") as consumer:
+            consumer.subscribe([topic])
+            consumed = 0
+            timeout = Timeout()
+            while timeout:
+                row = consumer.poll_row(0.1)
+                if row is None:
+                    if consumed == total:
+                        break
+                    continue
+                consumed += 1
+                if consumed < total:
+                    # There are unread messages, so the partition is not idle
+                    assert consumer.idle_since(topic=topic.name, partition=0) is None
+
+            # The partition is read to the end now
+            timeout = Timeout()
+            while timeout:
+                consumer.poll(0.1)
+                first_idle_since = consumer.idle_since(topic=topic.name, partition=0)
+                if first_idle_since is not None:
+                    break
+
+            # A new message makes the partition active again,
+            # and then it is read to the end one more time.
+            with producer_factory() as new_producer:
+                new_producer.produce(topic=topic.name, key=b"key", value=b'{"a":1}')
+            timeout = Timeout()
+            while timeout:
+                if consumer.poll_row(0.1) is not None:
+                    break
+            timeout = Timeout()
+            while timeout:
+                consumer.poll(0.1)
+                idle_since = consumer.idle_since(topic=topic.name, partition=0)
+                if idle_since is not None:
+                    assert idle_since > first_idle_since
+                    break
+
+    def test_idle_since_transactional_topic(
+        self, internal_consumer_factory, topic_json_serdes_factory, producer_factory
+    ):
+        """
+        The log of the transactional topic ends with a transaction marker,
+        and the partition must still be detected as read to the end.
+        """
+        topic = topic_json_serdes_factory()
+        total = 3
+        with producer_factory(transactional=True) as producer:
+            producer.begin_transaction()
+            for _ in range(total):
+                producer.produce(topic=topic.name, key=b"key", value=b'{"a":1}')
+            producer.commit_transaction()
+
+        with internal_consumer_factory(
+            auto_offset_reset="earliest",
+            extra_config={"isolation.level": "read_committed"},
+        ) as consumer:
+            consumer.subscribe([topic])
+            consumed = 0
+            timeout = Timeout()
+            while timeout:
+                if consumer.poll_row(0.1) is not None:
+                    consumed += 1
+                if (
+                    consumed == total
+                    and consumer.idle_since(topic=topic.name, partition=0) is not None
+                ):
+                    break
+
+    def test_idle_since_backpressured_partition(
+        self, internal_consumer_factory, topic_json_serdes_factory
+    ):
+        topic = topic_json_serdes_factory()
+        with internal_consumer_factory(auto_offset_reset="earliest") as consumer:
+            consumer.subscribe([topic])
+            timeout = Timeout()
+            while timeout:
+                consumer.poll(0.1)
+                if consumer.idle_since(topic=topic.name, partition=0) is not None:
+                    break
+
+            # Nothing is known about the partition while it is paused
+            consumer.trigger_backpressure(resume_after=0, offsets_to_seek={})
+            assert consumer.idle_since(topic=topic.name, partition=0) is None
+
+            consumer.resume_backpressured()
+            timeout = Timeout()
+            while timeout:
+                consumer.poll(0.1)
+                if consumer.idle_since(topic=topic.name, partition=0) is not None:
+                    break

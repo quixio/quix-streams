@@ -9,12 +9,14 @@ from quixstreams.exceptions import PartitionAssignmentError
 from quixstreams.kafka import AutoOffsetReset, BaseConsumer, ConnectionConfig
 from quixstreams.kafka.consumer import RebalancingCallback, raise_for_msg_error
 from quixstreams.models import (
+    MessageContext,
     RawConfluentKafkaMessageProto,
     Row,
     SuccessfulConfluentKafkaMessageProto,
     Topic,
 )
 from quixstreams.models.serializers.exceptions import IgnoreMessage
+from quixstreams.models.watermarks import WatermarkMarker, is_watermark_marker
 
 from .buffering import InternalConsumerBuffer
 
@@ -92,9 +94,15 @@ class InternalConsumer(BaseConsumer):
             auto_offset_reset=auto_offset_reset,
             auto_commit_enable=auto_commit_enable,
             on_commit=on_commit,
-            extra_config=extra_config,
+            # Ask the client to report when it reaches the end of a partition.
+            # It tells the partitions that have nothing left to read apart
+            # from the ones that are waiting for their turn to be processed.
+            extra_config={"enable.partition.eof": True, **(extra_config or {})},
         )
         self._on_error: ConsumerErrorCallback = on_error or default_on_consumer_error
+        # A mapping of <(topic, partition): monotonic time> for the partitions
+        # that have been read to the end
+        self._end_reached_at: dict[tuple[str, int], float] = {}
         self._topics: dict[str, Topic] = {}
         self._backpressurred_tps: set[TopicPartition] = set()
         self._max_partition_buffer_size = max_partition_buffer_size
@@ -143,6 +151,7 @@ class InternalConsumer(BaseConsumer):
                 tp for tp in partitions if not self._topics[tp.topic].is_changelog
             ]
             self._buffer.revoke_partitions(buffer_partitions)
+            self._forget_end_reached(partitions)
             if on_revoke is not None:
                 on_revoke(consumer, partitions)
 
@@ -151,6 +160,7 @@ class InternalConsumer(BaseConsumer):
                 tp for tp in partitions if not self._topics[tp.topic].is_changelog
             ]
             self._buffer.revoke_partitions(buffer_partitions)
+            self._forget_end_reached(partitions)
             if on_lost is not None:
                 on_lost(consumer, partitions)
 
@@ -165,6 +175,95 @@ class InternalConsumer(BaseConsumer):
     @property
     def consumer_exists(self) -> bool:
         return self._inner_consumer is not None
+
+    def poll(
+        self, timeout: Optional[float] = None
+    ) -> Optional[RawConfluentKafkaMessageProto]:
+        """
+        Consumes a single message, calls callbacks and returns events.
+
+        The "end of partition" events are tracked internally and never returned:
+        the method keeps polling until a message arrives or the timeout expires.
+        """
+        if timeout is None or timeout < 0:
+            while True:
+                msg = super().poll(timeout=timeout)
+                if msg is None or not self._track_end_reached(msg):
+                    return msg
+
+        deadline = monotonic() + timeout
+        remaining = timeout
+        while True:
+            msg = super().poll(timeout=remaining)
+            if msg is None or not self._track_end_reached(msg):
+                return msg
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return None
+
+    def consume(
+        self, num_messages: int = 1, timeout: Optional[float] = None
+    ) -> list[RawConfluentKafkaMessageProto]:
+        """
+        Consumes a list of messages (possibly empty on timeout).
+
+        The "end of partition" events are tracked internally and never returned:
+        the method keeps polling until messages arrive or the timeout expires.
+        """
+        track_end_reached = self._track_end_reached
+        deadline = None if timeout is None or timeout < 0 else monotonic() + timeout
+        remaining = timeout
+        while True:
+            events = super().consume(num_messages=num_messages, timeout=remaining)
+            messages = [msg for msg in events if not track_end_reached(msg)]
+            if messages or not events:
+                # Either there are messages to return or the timeout has expired
+                return messages
+            if deadline is not None:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    return messages
+
+    def idle_since(self, topic: str, partition: int) -> Optional[float]:
+        """
+        Check for how long the assigned partition has had nothing left to read.
+
+        The partition has nothing to read when it is consumed to the end, and all
+        consumed messages are passed to the application.
+        A partition that is waiting for other partitions to be processed is not idle
+        if it has unread messages.
+
+        :param topic: topic name
+        :param partition: partition number
+        :return: the monotonic time when the partition was read to the end,
+            or `None` if it has unread messages, paused, or its state is not known yet.
+        """
+        key = (topic, partition)
+        for tp in self._backpressurred_tps:
+            if tp.topic == topic and tp.partition == partition:
+                # Nothing is fetched for the paused partitions,
+                # so it's not known if they have new messages.
+                return None
+
+        if self._buffer.has_messages(topic=topic, partition=partition):
+            return None
+
+        end_reached_at = self._end_reached_at.get(key)
+        if end_reached_at is None:
+            # Fallback for the cases when the client doesn't report the end again
+            # (e.g. after seeking back and reading the same messages one more time).
+            # It works only when the last offset in the partition is a message:
+            # the position never reaches the high watermark if the log ends
+            # with a transaction marker.
+            try:
+                tp = TopicPartition(topic=topic, partition=partition)
+                position, *_ = self.position([tp])
+                _, high = self.get_watermark_offsets(partition=tp, cached=True)
+            except Exception:
+                return None
+            if 0 <= high <= position.offset:
+                end_reached_at = self._end_reached_at[key] = monotonic()
+        return end_reached_at
 
     def poll_row(
         self, timeout: Optional[float] = None, buffered: bool = False
@@ -195,6 +294,24 @@ class InternalConsumer(BaseConsumer):
         topic_name = msg.topic()
         try:
             topic = self._topics[topic_name]
+            if topic.is_repartition and msg.key() is None:
+                headers = msg.headers()
+                if is_watermark_marker(headers):
+                    # The message is a watermark of the upstream partition.
+                    # It is never deserialized with the topic deserializers.
+                    return Row(
+                        value=WatermarkMarker.loads(msg.value() or b""),
+                        key=None,
+                        timestamp=msg.timestamp()[1],
+                        context=MessageContext(
+                            topic=topic_name,
+                            partition=msg.partition(),
+                            offset=msg.offset(),
+                            size=len(msg),
+                            leader_epoch=msg.leader_epoch(),
+                        ),
+                        headers=headers,
+                    )
             row_or_rows = topic.row_deserialize(message=msg)
             return row_or_rows
         except IgnoreMessage:
@@ -210,7 +327,36 @@ class InternalConsumer(BaseConsumer):
         super().close()
         self.reset_backpressure()
         self._buffer.close()
+        self._end_reached_at.clear()
         self._inner_consumer = None
+
+    def _track_end_reached(self, msg: RawConfluentKafkaMessageProto) -> bool:
+        """
+        Track which partitions are read to the end.
+
+        :return: `True` if the message is the "end of partition" event
+            and must not be processed further, otherwise `False`.
+        """
+        error = msg.error()
+        if error is None:
+            # A new message means the partition has data again
+            if self._end_reached_at:
+                self._end_reached_at.pop(
+                    (msg.topic(), msg.partition()),  # type: ignore[arg-type]
+                    None,
+                )
+            return False
+        if error.code() == KafkaError._PARTITION_EOF:  # noqa: SLF001
+            self._end_reached_at.setdefault(
+                (msg.topic(), msg.partition()),  # type: ignore[arg-type]
+                monotonic(),
+            )
+            return True
+        return False
+
+    def _forget_end_reached(self, partitions: list[TopicPartition]):
+        for tp in partitions:
+            self._end_reached_at.pop((tp.topic, tp.partition), None)
 
     @property
     def backpressured_tps(self) -> set[TopicPartition]:
@@ -232,7 +378,7 @@ class InternalConsumer(BaseConsumer):
 
         changelog_topics = {k for k, v in self._topics.items() if v.is_changelog}
         for tp in self.assignment():
-            # Pause only data and watermarks TPs, excluding changelog TPs
+            # Pause only data TPs, excluding changelog TPs
             if tp.topic in changelog_topics:
                 continue
 
@@ -243,6 +389,7 @@ class InternalConsumer(BaseConsumer):
             )
             self.pause(partitions=[tp])
             self._buffer.clear(topic=tp.topic, partition=tp.partition)
+            self._end_reached_at.pop((tp.topic, tp.partition), None)
 
             # Seek the TP back to the "offset_to_seek" to start from it on resume.
             # The "offset_to_seek" is provided by the Checkpoint and is expected to be the

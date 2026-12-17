@@ -38,9 +38,7 @@ def dataframe_factory(topic_manager_topic_factory, topic_manager_factory):
         consumer = MagicMock(spec_set=InternalConsumer)
         sink_manager = SinkManager()
         registry = registry or default_registry
-        watermark_manager = WatermarkManager(
-            topic_manager=topic_manager, producer=producer
-        )
+        watermark_manager = WatermarkManager(producer=producer)
 
         processing_ctx = ProcessingContext(
             producer=producer,

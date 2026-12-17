@@ -105,7 +105,7 @@ class TimeWindow(Window):
                 yield window, key, window["start"], None
 
             ctx = message_context()
-            logger.info(
+            logger.debug(
                 f"Expired {total_expired} windows after processing "
                 f"the watermark at {format_timestamp(timestamp_ms)}. "
                 f"window_name={self._name} topic={ctx.topic} "

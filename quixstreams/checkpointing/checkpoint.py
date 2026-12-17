@@ -59,13 +59,13 @@ class BaseCheckpoint(abc.ABC):
 
     def mark_watermarks_produced(self):
         """
-        Signal that watermarks were produced into the current transaction.
+        Signal that watermark markers were produced into the current transaction.
 
         This prevents the checkpoint from being treated as empty (and therefore
         aborted in EOS mode) when no application messages were processed but
-        watermarks were written to the watermarks topic.  Aborting an empty
-        checkpoint would silently drop those watermark messages, stalling the
-        global watermark and blocking all window expiry.
+        the markers were written to the repartition topics.
+        Aborting such a checkpoint would drop the markers and stall
+        the watermarks of the downstream partitions.
         """
         self._watermarks_produced = True
 
@@ -275,7 +275,7 @@ class Checkpoint(BaseCheckpoint):
                 offsets, self._consumer.consumer_group_metadata()
             )
         elif offsets:
-            # Checkpoint may have no offsets processed when only watermarks are processed.
+            # Checkpoint may have no offsets processed when only watermarks are produced.
             # In this case we don't have anything to commit to Kafka.
             logger.debug("Checkpoint: committing consumer")
             try:
