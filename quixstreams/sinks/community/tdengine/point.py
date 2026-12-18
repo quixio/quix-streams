@@ -351,14 +351,16 @@ def _convert_timestamp(timestamp, precision=DEFAULT_WRITE_PRECISION):
 
         ns = date_helper.to_nanoseconds(timestamp)
 
+        # Integer division: nanoseconds since the epoch do not fit in a float,
+        # so dividing by 1e3 etc. could drop a unit when truncated.
         if precision is None or precision == "ns":
             return ns
         elif precision == "us":
-            return ns / 1e3
+            return ns // 10**3
         elif precision == "ms":
-            return ns / 1e6
+            return ns // 10**6
         elif precision == "s":
-            return ns / 1e9
+            return ns // 10**9
 
     raise ValueError(timestamp)
 
