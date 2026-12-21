@@ -13,7 +13,7 @@ By default, the data will include the kafka message key, value, and timestamp.
 
 `LocalFileSink` is a batching sink that writes data to your local filesystem.
 
-It batches processed records in memory per topic partition and writes them to files in a specified directory structure. Files are organized by topic and partition. When append mode is disabled (default), each batch is written to a separate file named by its starting offset. When append mode is enabled, all records for a partition are written to a single file.
+It batches processed records in memory per topic partition and writes them to files in a specified directory structure. Files are organized by topic and partition. When append mode is disabled (default), each batch is written to a separate file named by its starting offset. Append mode reuses the latest file for the configured extension, or creates one when no file matches. Plain and gzip-compressed JSON Lines use separate files.
 
 The sink can either create new files for each batch or append to existing files (when using formats that support appending).
 

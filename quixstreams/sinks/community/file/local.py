@@ -31,9 +31,8 @@ class LocalFileSink(FileSink):
     ) -> None:
         """Initialize the local destination.
 
-        :param append: If True, append to existing files instead of creating new
-            ones by selecting the lexicographical last file in the given directory
-            (or creates one).
+        :param append: If True, append to the lexicographically last file with the
+            configured format extension in the partition directory, or create one.
             Defaults to False.
         :param directory: Base directory path for storing files. Defaults to
             current directory.
@@ -77,14 +76,22 @@ class LocalFileSink(FileSink):
         return self._existing_file(directory) or directory / self._filename(batch)
 
     def _existing_file(self, directory: Path) -> Optional[Path]:
-        """Find the most recent file in the directory for append mode.
+        """Find the last output file for the configured format in append mode.
 
         :param directory: Directory to search for existing files.
-        :return: Path to the most recent file if in append mode and files exist,
-            None otherwise.
+        :return: Path to the last matching file, or None if there is no match
+            or append mode is disabled.
         """
-        if self._append and (files := sorted(directory.iterdir())):
-            file = files[-1]
+        if not self._append:
+            return None
+
+        extension = self._format.file_extension
+        files = (
+            path
+            for path in directory.iterdir()
+            if path.is_file() and path.name.endswith(extension)
+        )
+        file = max(files, default=None)
+        if file is not None:
             logger.debug("Found existing file for append: %s", file)
-            return file
-        return None
+        return file
