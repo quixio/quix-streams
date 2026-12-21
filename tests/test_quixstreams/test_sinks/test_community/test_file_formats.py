@@ -62,3 +62,78 @@ def test_local_file_sink_serializes_message_key(
         _timestamp=1700000000000,
     )
     assert rows == [expected]
+
+
+@pytest.mark.parametrize("initial_compress", [False, True])
+def test_local_file_sink_append_separates_compressed_and_plain_files(
+    tmp_path, monkeypatch, initial_compress
+):
+    monkeypatch.chdir(tmp_path)
+
+    for offset, compress in (
+        (42, initial_compress),
+        (43, not initial_compress),
+        (44, initial_compress),
+        (45, not initial_compress),
+    ):
+        record_id = f"{offset:05d}"
+        sink = LocalFileSink(
+            append=True,
+            directory="data",
+            format=JSONFormat(compress=compress),
+        )
+        sink.add(
+            value={"invoice_id": record_id, "customer": "فاتورة ACME"},
+            key=record_id,
+            timestamp=1735689600000,
+            headers=[],
+            topic="invoices",
+            partition=0,
+            offset=offset,
+        )
+        sink.flush()
+
+    output_dir = tmp_path / "data" / "invoices" / "0"
+    (output_dir / "0000000000000000999.jsonl").mkdir()
+    plain_files = sorted(p for p in output_dir.glob("*.jsonl") if p.is_file())
+    gzip_files = sorted(p for p in output_dir.glob("*.jsonl.gz") if p.is_file())
+    assert len(plain_files) == 1
+    assert len(gzip_files) == 1
+
+    plain_rows = [
+        json.loads(line)
+        for line in plain_files[0].read_text(encoding="utf-8").splitlines()
+    ]
+    with gzip.open(gzip_files[0], "rt", encoding="utf-8") as fp:
+        gzip_rows = [json.loads(line) for line in fp.read().splitlines()]
+
+    expected_initial = ["00042", "00044"]
+    expected_toggled = ["00043", "00045"]
+    if initial_compress:
+        assert [r["_value"]["invoice_id"] for r in gzip_rows] == expected_initial
+        assert [r["_value"]["invoice_id"] for r in plain_rows] == expected_toggled
+    else:
+        assert [r["_value"]["invoice_id"] for r in plain_rows] == expected_initial
+        assert [r["_value"]["invoice_id"] for r in gzip_rows] == expected_toggled
+
+    # A subsequent append ignores non-matching files/directories in the same partition dir.
+    sink = LocalFileSink(
+        append=True,
+        directory="data",
+        format=JSONFormat(compress=False),
+    )
+    sink.add(
+        value={"invoice_id": "00046"},
+        key="00046",
+        timestamp=1735689600000,
+        headers=[],
+        topic="invoices",
+        partition=0,
+        offset=46,
+    )
+    sink.flush()
+    final_plain = [
+        json.loads(line)
+        for line in plain_files[0].read_text(encoding="utf-8").splitlines()
+    ]
+    assert final_plain[-1]["_value"]["invoice_id"] == "00046"
