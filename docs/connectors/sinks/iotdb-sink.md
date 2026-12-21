@@ -88,8 +88,16 @@ A record such as:
 
 is written as a row in `factory.sensor_data`. Record fields are matched to table
 columns by name, ignoring case. Fields that are not present in the table schema are
-ignored. Missing values are written as NULL. TAG and ATTRIBUTE values are sent as
-strings, and FIELD values are validated against the column type.
+ignored. Missing TAG and FIELD values are written as NULL. TAG and ATTRIBUTE values
+are sent as strings, and FIELD values are validated against the column type.
+
+Each record must contain at least one FIELD column of the table; a record with only
+TAG or ATTRIBUTE values is rejected.
+
+ATTRIBUTE values are only written when the record sets them. If an ATTRIBUTE key is
+missing or its value is `None`, the attribute already stored for the device is kept
+unchanged. To achieve this, records within one request are grouped by the set of
+ATTRIBUTE columns they contain, so a batch can be sent as several insert requests.
 
 `table` can also be a callable that receives the message value and returns a table
 name, which allows records to be routed to different tables:
@@ -152,9 +160,16 @@ With a record such as:
 
 the device path is composed from `database` and `device`, so this record is written to
 `root.factory.dev1`. `device` can be a static path relative to the database or a
-callable that receives the message value and returns one. Record fields are matched to
-measurement names exactly, and fields that are not measurements of the device are
-ignored.
+callable that receives the message value and returns one. Device path segments that
+are not plain identifiers (for example `d-3`, `123`, or non-ASCII names) are quoted
+with backticks automatically; segments that are already wrapped in backticks are kept
+as they are, with a doubled backtick standing for a literal backtick.
+
+Record fields are matched to measurement names exactly, using the unquoted name (a
+measurement created as `` `a-b` `` is matched by the record key `a-b`). Only the
+measurements directly under the device are used, and fields that are not measurements
+of the device are ignored. A record that matches none of the device measurements is
+rejected.
 
 ## How It Works
 
@@ -164,7 +179,7 @@ and writes them to IoTDB when a checkpoint is committed. Records are grouped by 
 to `batch_size` records.
 
 The sink reads the table schema with `DESC <table>` or the device schema with
-`SHOW DEVICES` and `SHOW TIMESERIES` before writing. The schema is cached per table or
+`SHOW DEVICES <device>` and `SHOW TIMESERIES <device>.*` before writing. The schema is cached per table or
 device and refreshed after a failed insert.
 
 ### Timestamps
@@ -187,22 +202,52 @@ IoTDB:
 
 - `BOOLEAN` accepts booleans.
 - `INT32` and `INT64` accept integers within their range.
-- `FLOAT` and `DOUBLE` accept finite numbers.
+- `FLOAT` and `DOUBLE` accept finite numbers. A `FLOAT` value is rejected if it
+  overflows to infinity when rounded to 32-bit precision. Values smaller than the
+  smallest 32-bit float are stored as `0.0` by IoTDB.
 - `STRING` and `TEXT` accept strings.
 - `TIMESTAMP` accepts integer server-precision timestamps and `datetime` or ISO 8601
   strings.
-- `DATE` accepts integers, `date`, `datetime`, or ISO date strings.
+- `DATE` accepts integers in `YYYYMMDD` format (for example `20250216`), `date`,
+  `datetime`, or ISO 8601 date and date-time strings. Invalid dates such as
+  `20240230` are rejected, and years must be between 1000 and 9999. For `datetime`
+  values and date-time strings, the calendar date as written is used, without
+  converting to UTC: `"2025-02-16T23:00:00-05:00"` is stored as `2025-02-16`.
+- `BLOB` accepts strings. The string is sent as text and IoTDB stores its UTF-8
+  bytes; `bytes` values are rejected. For example, `"hello"` is stored as
+  `0x68656c6c6f`.
 
 TAG and ATTRIBUTE columns accept scalar values and are sent as strings. Values for
 unknown schema types are passed through to IoTDB.
+
+### Invalid Records
+
+Records are validated before any data is sent, so a batch with an invalid record is
+not partially written. Validation errors include the topic, partition, and offset of
+the failing record.
+
+Because the batch is retried from the last committed checkpoint, an invalid record
+fails every retry and blocks the partition until it is handled. Make sure records
+match the target schema, for example by filtering or transforming them in the
+`StreamingDataFrame` before calling `sink()`.
 
 ### Delivery Guarantees
 
 `IoTDBSink` provides at-least-once delivery guarantees. When a checkpoint fails, the
 records are processed again. IoTDB applies last-write-wins semantics for rows with the
-same timestamp and device/table identity, so rewriting identical data is safe. The sink
-treats HTTP 429 and 503 responses as backpressure and pauses the affected partitions
-using `SinkBackpressureError`.
+same timestamp and device/table identity, so rewriting identical data is safe.
+
+The sink pauses the affected partitions using `SinkBackpressureError` and retries the
+batch later when a request made while writing a batch:
+
+- receives HTTP 429 or 503 (honouring the `Retry-After` header when present);
+- returns one of the IoTDB overload status codes: `602` (storage engine not ready),
+  `606` (write process rejected), `712` (internal request timeout), `1701`, `1704`,
+  or `1705` (request or write quota exceeded);
+- times out or fails with a connection error.
+
+Without a `Retry-After` header, partitions are paused for 30 seconds. Other errors,
+including authentication failures, are raised.
 
 ## Configuration
 

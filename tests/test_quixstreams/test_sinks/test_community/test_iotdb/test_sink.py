@@ -1,5 +1,5 @@
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -570,3 +570,120 @@ class TestValueConversion:
         sink.flush()
 
         assert server.insert_requests[0][1]["values"] == [[20_250_216]]
+
+
+class TestReviewedConversions:
+    @pytest.fixture
+    def typed_sink(self, server, sink_factory, start_sink):
+        def inner(*columns):
+            server.table_columns = [
+                ("time", "TIMESTAMP", "TIME"),
+                ("k", "STRING", "FIELD"),
+                *columns,
+            ]
+            return start_sink(sink_factory(table="typed"))
+
+        return inner
+
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            (20240229, 20240229),
+            (19700101, 19700101),
+            (date(2024, 2, 29), 20240229),
+            ("2024-02-29", 20240229),
+            # Timezone-aware values keep their own calendar date (no UTC shift)
+            ("2024-01-01T23:00:00-05:00", 20240101),
+            (datetime(2024, 1, 1, 23, tzinfo=timezone(timedelta(hours=-5))), 20240101),
+            ("2024-01-01T01:00:00+09:00", 20240101),
+            ("2024-01-01T23:30:00Z", 20240101),
+            (datetime(2024, 1, 1, 23, 30), 20240101),
+        ],
+    )
+    def test_date_values(self, server, typed_sink, add_records, value, expected):
+        sink = typed_sink(("day", "DATE", "FIELD"))
+        add_records(sink, [{"value": {"k": "x", "day": value}}])
+
+        sink.flush()
+
+        assert server.insert_requests[0][1]["values"] == [["x", expected]]
+
+    @pytest.mark.parametrize(
+        "value, exception",
+        [
+            (20240230, ValueError),
+            (20231301, ValueError),
+            (2024, ValueError),
+            (-20240101, ValueError),
+            (99991232, ValueError),
+            (True, TypeError),
+            (date(999, 12, 31), ValueError),
+        ],
+    )
+    def test_invalid_date_values(
+        self, server, typed_sink, add_records, value, exception
+    ):
+        sink = typed_sink(("day", "DATE", "FIELD"))
+        add_records(sink, [{"value": {"k": "x", "day": value}}])
+
+        with pytest.raises(exception, match="DATE"):
+            sink.flush()
+        assert server.insert_requests == []
+
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            (3.4028235e38, 3.4028235e38),
+            (-3.4028235e38, -3.4028235e38),
+            (3.4028234663852886e38, 3.4028234663852886e38),
+            (1e-50, 1e-50),
+        ],
+    )
+    def test_float_bounds(self, server, typed_sink, add_records, value, expected):
+        sink = typed_sink(("f", "FLOAT", "FIELD"))
+        add_records(sink, [{"value": {"k": "x", "f": value}}])
+
+        sink.flush()
+
+        assert server.insert_requests[0][1]["values"] == [["x", expected]]
+
+    @pytest.mark.parametrize("value", [3.4028236e38, -3.5e38, 10**39])
+    def test_float_overflow_is_rejected(self, server, typed_sink, add_records, value):
+        sink = typed_sink(("f", "FLOAT", "FIELD"))
+        add_records(sink, [{"value": {"k": "x", "f": value}}])
+
+        with pytest.raises(ValueError, match="out of range for FLOAT"):
+            sink.flush()
+
+    def test_blob_string_is_sent_as_is(self, server, typed_sink, add_records):
+        sink = typed_sink(("b", "BLOB", "FIELD"))
+        add_records(sink, [{"value": {"k": "x", "b": "hello"}}])
+
+        sink.flush()
+
+        assert server.insert_requests[0][1]["values"] == [["x", "hello"]]
+
+
+class TestAuthErrors:
+    @pytest.mark.parametrize("code", [800, 801, 802, 804])
+    def test_auth_codes_are_raised_on_detection(
+        self, server, sink_factory, start_sink, code
+    ):
+        server.query_responses[("/rest/table/v1/query", "SHOW VARIABLES")] = (
+            httpx.Response(200, json={"code": code, "message": "auth failed"})
+        )
+
+        with pytest.raises(IoTDBSinkException, match="auth failed"):
+            start_sink(sink_factory(table="sensor_data"))
+
+    @pytest.mark.parametrize("code", [600, 603])
+    def test_non_auth_codes_fall_back_to_now(
+        self, server, sink_factory, start_sink, code
+    ):
+        server.query_responses[("/rest/table/v1/query", "SHOW VARIABLES")] = (
+            httpx.Response(200, json={"code": code, "message": "not auth"})
+        )
+
+        sink = start_sink(sink_factory(table="sensor_data"))
+
+        assert sink._server_precision == "ms"

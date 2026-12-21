@@ -1,8 +1,10 @@
 import logging
 import math
 import re
+import struct
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Literal, Optional, Union, get_args
@@ -39,9 +41,21 @@ _INT32_MIN = -(2**31)
 _INT32_MAX = 2**31 - 1
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
-_FLOAT32_MAX = 3.4028234663852886e38
+_MIN_DATE_YEAR = 1000
+_MAX_DATE_YEAR = 9999
 _DEFAULT_RETRY_AFTER = 30.0
-_AUTH_ERROR_CODES = {600, 603, 800, 801}
+# INIT_AUTH_ERROR, WRONG_LOGIN_PASSWORD, NOT_LOGIN, USER_NOT_EXIST
+_AUTH_ERROR_CODES = {800, 801, 802, 804}
+# Transient IoTDB status codes that signal an overloaded server:
+# STORAGE_ENGINE_NOT_READY, WRITE_PROCESS_REJECT, INTERNAL_REQUEST_TIME_OUT,
+# NUM_REQUESTS_EXCEEDED, NUM_WRITE_REQUESTS_EXCEEDED, WRITE_SIZE_EXCEEDED
+_BACKPRESSURE_CODES = {602, 606, 712, 1701, 1704, 1705}
+_BACKPRESSURE_HTTP_STATUSES = {429, 503}
+_TRANSIENT_HTTP_ERRORS = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+)
 _SIMPLE_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -65,6 +79,19 @@ class _Column:
     name: str
     data_type: str
     category: str
+    # Name as it must be sent to IoTDB (quoted tree-model measurement names)
+    wire_name: str = ""
+
+    @property
+    def request_name(self) -> str:
+        return self.wire_name or self.name
+
+
+@dataclass(frozen=True)
+class _Record:
+    value: Mapping[str, Any]
+    timestamp: int
+    location: str
 
 
 @dataclass(frozen=True)
@@ -268,37 +295,83 @@ class IoTDBSink(BatchingSink):
         if batch.size == 0:
             return
 
-        grouped: dict[str, list[tuple[Mapping[str, Any], int]]] = {}
+        grouped: dict[str, list[_Record]] = {}
         for item in batch:
-            target = self._target_name(item.value)
-            timestamp = self._timestamp(item.value, item.timestamp)
-            grouped.setdefault(target, []).append((item.value, timestamp))
+            location = (
+                f"topic={batch.topic!r} partition={batch.partition} "
+                f"offset={item.offset}"
+            )
+            with _record_context(location):
+                target = self._target_name(item.value)
+                timestamp = self._timestamp(item.value, item.timestamp)
+            grouped.setdefault(target, []).append(
+                _Record(value=item.value, timestamp=timestamp, location=location)
+            )
 
-        for target, records in grouped.items():
-            for start in range(0, len(records), self._batch_size):
-                self._write_chunk(target, records[start : start + self._batch_size])
-
-    def _write_chunk(self, target: str, records: list[tuple[Mapping[str, Any], int]]):
+        # Validate and convert the whole batch before sending anything, so an
+        # invalid record fails the checkpoint before any data is written.
         if self._model == "table":
-            self._write_table_chunk(target, records)
+            table_tablets = [
+                (table, tablet)
+                for table, records in grouped.items()
+                for tablet in self._prepare_table_tablets(table, records)
+            ]
+            for table, tablet in table_tablets:
+                self._send_table_tablet(table, tablet)
         else:
-            self._write_tree_chunk(target, records)
+            tree_tablets = [
+                (device, tablet)
+                for device, records in grouped.items()
+                for tablet in self._prepare_tree_tablets(device, records)
+            ]
+            for device, tablet in tree_tablets:
+                self._send_tree_tablet(device, tablet)
 
-    def _write_table_chunk(
-        self, table: str, records: list[tuple[Mapping[str, Any], int]]
-    ):
+    def _prepare_table_tablets(
+        self, table: str, records: list[_Record]
+    ) -> list[list[tuple[int, dict[str, Any]]]]:
         schema = self._get_table_schema(table)
-        record_values = [
-            self._match_table_values(table, value, schema) for value, _ in records
+        # Rows are split by the set of ATTRIBUTE columns they carry, so a row never
+        # sends a null for an ATTRIBUTE it does not set. Null ATTRIBUTE values
+        # would otherwise overwrite stored attributes on some IoTDB versions.
+        groups: dict[frozenset[str], list[tuple[int, dict[str, Any]]]] = {}
+        for record in records:
+            with _record_context(record.location):
+                row = self._match_table_values(table, record.value, schema)
+            attributes = frozenset(
+                name
+                for name in row
+                if schema.columns_by_lower_name[name.lower()].category == "ATTRIBUTE"
+            )
+            groups.setdefault(attributes, []).append((record.timestamp, row))
+        return [
+            rows[start : start + self._batch_size]
+            for rows in groups.values()
+            for start in range(0, len(rows), self._batch_size)
         ]
-        present_columns = set().union(*(row.keys() for row in record_values))
+
+    def _prepare_tree_tablets(
+        self, device: str, records: list[_Record]
+    ) -> list[list[tuple[int, dict[str, Any]]]]:
+        schema = self._get_device_schema(device)
+        rows = []
+        for record in records:
+            with _record_context(record.location):
+                matched = self._match_tree_values(device, record.value, schema)
+            rows.append((record.timestamp, matched))
+        return [
+            rows[start : start + self._batch_size]
+            for start in range(0, len(rows), self._batch_size)
+        ]
+
+    def _send_table_tablet(self, table: str, rows: list[tuple[int, dict[str, Any]]]):
+        schema = self._get_table_schema(table)
+        present_columns = set().union(*(row.keys() for _, row in rows))
         columns = [
             column for column in schema.columns if column.name in present_columns
         ]
-        if not columns:
-            raise ValueError(f"No fields from the record match IoTDB table {table!r}")
-        timestamps = [timestamp for _, timestamp in records]
-        values = [[row.get(column.name) for column in columns] for row in record_values]
+        timestamps = [timestamp for timestamp, _ in rows]
+        values = [[row.get(column.name) for column in columns] for _, row in rows]
         payload = {
             "database": self._database,
             "table": table,
@@ -310,7 +383,9 @@ class IoTDBSink(BatchingSink):
         }
         started = time.monotonic()
         try:
-            response = self._post("/rest/table/v1/insertTablet", payload)
+            response = self._post(
+                "/rest/table/v1/insertTablet", payload, allow_backpressure=True
+            )
             self._parse_response(response, allow_backpressure=True)
         except IoTDBSinkException:
             self._table_schemas.pop(table.lower(), None)
@@ -319,33 +394,24 @@ class IoTDBSink(BatchingSink):
         logger.info(
             "Sent %d records to IoTDB table %r; "
             "min_timestamp=%s max_timestamp=%s time_elapsed=%ss",
-            len(records),
+            len(rows),
             table,
             min(timestamps),
             max(timestamps),
             elapsed,
         )
 
-    def _write_tree_chunk(
-        self, device: str, records: list[tuple[Mapping[str, Any], int]]
-    ):
+    def _send_tree_tablet(self, device: str, rows: list[tuple[int, dict[str, Any]]]):
         schema = self._get_device_schema(device)
-        record_values = [
-            self._match_tree_values(device, value, schema) for value, _ in records
-        ]
-        present_columns = set().union(*(row.keys() for row in record_values))
+        present_columns = set().union(*(row.keys() for _, row in rows))
         columns = [
             column for column in schema.columns if column.name in present_columns
         ]
-        if not columns:
-            raise ValueError(
-                f"No measurements from the record match IoTDB device {device!r}"
-            )
-        timestamps = [timestamp for _, timestamp in records]
-        values = [[row.get(column.name) for row in record_values] for column in columns]
+        timestamps = [timestamp for timestamp, _ in rows]
+        values = [[row.get(column.name) for _, row in rows] for column in columns]
         payload = {
             "device": device,
-            "measurements": [column.name for column in columns],
+            "measurements": [column.request_name for column in columns],
             "data_types": [column.data_type for column in columns],
             "timestamps": timestamps,
             "values": values,
@@ -353,7 +419,9 @@ class IoTDBSink(BatchingSink):
         }
         started = time.monotonic()
         try:
-            response = self._post("/rest/v2/insertTablet", payload)
+            response = self._post(
+                "/rest/v2/insertTablet", payload, allow_backpressure=True
+            )
             self._parse_response(response, allow_backpressure=True)
         except IoTDBSinkException:
             self._device_schemas.pop(device, None)
@@ -362,7 +430,7 @@ class IoTDBSink(BatchingSink):
         logger.info(
             "Sent %d records to IoTDB device %r; "
             "min_timestamp=%s max_timestamp=%s time_elapsed=%ss",
-            len(records),
+            len(rows),
             device,
             min(timestamps),
             max(timestamps),
@@ -391,11 +459,11 @@ class IoTDBSink(BatchingSink):
                 f"The {self._model} name must be a non-empty string, got {target!r}"
             )
         if self._model == "tree":
-            database = self._database.rstrip(".")
-            device = target.strip(".")
+            database = _split_tree_path(self._database.rstrip("."))
+            device = _split_tree_path(target.strip("."))
             if not device:
                 raise ValueError("The device path must contain at least one segment")
-            return f"{database}.{device}"
+            return _format_tree_path(database + device)
         return target
 
     def _match_table_values(
@@ -403,6 +471,7 @@ class IoTDBSink(BatchingSink):
     ) -> dict[str, Any]:
         matched: dict[str, Any] = {}
         seen_keys: dict[str, Any] = {}
+        has_field = False
         for key, raw_value in value.items():
             key_lower = str(key).lower()
             column = schema.columns_by_lower_name.get(key_lower)
@@ -415,10 +484,23 @@ class IoTDBSink(BatchingSink):
                     f"{seen_keys[key_lower]!r} and {key!r}"
                 )
             seen_keys[key_lower] = key
+            if column.category == "FIELD":
+                has_field = True
+            elif column.category == "ATTRIBUTE" and raw_value is None:
+                # A None ATTRIBUTE value keeps the stored attribute unchanged.
+                continue
             matched[column.name] = self._convert_value(raw_value, column)
-        if not matched:
+        if not seen_keys:
             raise ValueError(
                 f"No fields from the record match columns of IoTDB table {table!r}"
+            )
+        if not has_field:
+            field_names = [
+                column.name for column in schema.columns if column.category == "FIELD"
+            ]
+            raise ValueError(
+                f"Record for IoTDB table {table!r} does not contain any FIELD "
+                f"column; at least one of {field_names} is required"
             )
         return matched
 
@@ -433,7 +515,8 @@ class IoTDBSink(BatchingSink):
             matched[column.name] = self._convert_value(raw_value, column)
         if not matched:
             raise ValueError(
-                f"No measurements from the record match IoTDB device {device!r}"
+                f"No measurements from the record match IoTDB device {device!r}; "
+                f"device measurements: {[column.name for column in schema.columns]}"
             )
         return matched
 
@@ -498,7 +581,7 @@ class IoTDBSink(BatchingSink):
                     f"Value for {data_type} column {column.name!r} must be finite, "
                     f"got {value!r}"
                 )
-            if data_type == "FLOAT" and abs(float_value) > _FLOAT32_MAX:
+            if data_type == "FLOAT" and not _fits_float32(float_value):
                 raise ValueError(
                     f"Value {value} is out of range for FLOAT column "
                     f"{column.name!r}"
@@ -514,8 +597,6 @@ class IoTDBSink(BatchingSink):
                 return value
             return self._datish_to_server_timestamp(value, column.name)
         if data_type == "DATE":
-            if isinstance(value, int) and not isinstance(value, bool):
-                return value
             return _to_iotdb_date(value, column.name)
         if data_type == "BLOB":
             if isinstance(value, (bytes, bytearray)):
@@ -541,7 +622,9 @@ class IoTDBSink(BatchingSink):
         schema = self._table_schemas.get(cache_key)
         if schema is not None:
             return schema
-        result = self._query_table(f"DESC {_quote_identifier(table)}")
+        result = self._query_table(
+            f"DESC {_quote_identifier(table)}", allow_backpressure=True
+        )
         name_index = _find_column(result, "ColumnName")
         type_index = _find_column(result, "DataType")
         category_index = _find_column(result, "Category")
@@ -572,31 +655,41 @@ class IoTDBSink(BatchingSink):
         schema = self._device_schemas.get(device)
         if schema is not None:
             return schema
-        quoted_device = _quote_tree_path(device)
-        devices = self._query_tree(f"SHOW DEVICES {quoted_device}")
+        # `device` is already normalized with _format_tree_path()
+        devices = self._query_tree(f"SHOW DEVICES {device}", allow_backpressure=True)
         device_index = _find_column(devices, "Device")
         aligned_index = _find_column(devices, "IsAligned")
         is_aligned: Optional[bool] = None
         for row in devices.rows:
-            if str(row[device_index]) == device:
+            if _normalize_tree_path(str(row[device_index])) == device:
                 is_aligned = _to_bool(row[aligned_index])
                 break
         if is_aligned is None:
             raise IoTDBSinkException(f"IoTDB device {device!r} does not exist")
-        series = self._query_tree(f"SHOW TIMESERIES {quoted_device}.**")
+        series = self._query_tree(
+            f"SHOW TIMESERIES {device}.*", allow_backpressure=True
+        )
         timeseries_index = _find_column(series, "Timeseries")
         type_index = _find_column(series, "DataType")
-        prefix = f"{device}."
+        device_segments = _split_tree_path(device)
         columns = []
         for row in series.rows:
-            timeseries = str(row[timeseries_index])
-            if not timeseries.startswith(prefix):
+            try:
+                segments = _split_tree_path(str(row[timeseries_index]))
+            except ValueError:
                 continue
+            if (
+                len(segments) != len(device_segments) + 1
+                or segments[:-1] != device_segments
+            ):
+                continue
+            measurement = segments[-1]
             columns.append(
                 _Column(
-                    name=timeseries[len(prefix) :],
+                    name=measurement,
                     data_type=str(row[type_index]).upper(),
                     category="FIELD",
+                    wire_name=_quote_tree_node(measurement),
                 )
             )
         if not columns:
@@ -693,12 +786,16 @@ class IoTDBSink(BatchingSink):
                 return precision
         return None
 
-    def _query_table(self, sql: str) -> _QueryResult:
+    def _query_table(
+        self, sql: str, *, allow_backpressure: bool = False
+    ) -> _QueryResult:
         data = self._parse_response(
             self._post(
                 "/rest/table/v1/query",
                 {"database": self._database, "sql": sql},
-            )
+                allow_backpressure=allow_backpressure,
+            ),
+            allow_backpressure=allow_backpressure,
         )
         raw_columns = data.get("column_names") or []
         raw_rows = data.get("values") or []
@@ -713,8 +810,17 @@ class IoTDBSink(BatchingSink):
             rows=rows,
         )
 
-    def _query_tree(self, sql: str) -> _QueryResult:
-        data = self._parse_response(self._post("/rest/v2/query", {"sql": sql}))
+    def _query_tree(
+        self, sql: str, *, allow_backpressure: bool = False
+    ) -> _QueryResult:
+        data = self._parse_response(
+            self._post(
+                "/rest/v2/query",
+                {"sql": sql},
+                allow_backpressure=allow_backpressure,
+            ),
+            allow_backpressure=allow_backpressure,
+        )
         raw_columns = data.get("column_names") or data.get("expressions") or []
         raw_values = data.get("values") or []
         if not isinstance(raw_columns, list) or not isinstance(raw_values, list):
@@ -737,13 +843,33 @@ class IoTDBSink(BatchingSink):
             rows=rows,
         )
 
-    def _post(self, path: str, payload: dict[str, Any]) -> httpx.Response:
+    def _post(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        allow_backpressure: bool = False,
+    ) -> httpx.Response:
         if self._client is None:
             raise RuntimeError(
                 "IoTDBSink is not initialized; call setup() before writing"
             )
         try:
             return self._client.post(f"{self._host}{path}", json=payload)
+        except _TRANSIENT_HTTP_ERRORS as exc:
+            if allow_backpressure:
+                logger.warning(
+                    "Transient error while sending data to IoTDB at %s%s: %r; "
+                    "pausing the partitions for %s seconds",
+                    self._host,
+                    path,
+                    exc,
+                    _DEFAULT_RETRY_AFTER,
+                )
+                raise SinkBackpressureError(retry_after=_DEFAULT_RETRY_AFTER) from exc
+            raise IoTDBSinkException(
+                f"Failed to send data to IoTDB at {self._host}{path}: {exc}"
+            ) from exc
         except httpx.HTTPError as exc:
             raise IoTDBSinkException(
                 f"Failed to send data to IoTDB at {self._host}{path}: {exc}"
@@ -752,10 +878,8 @@ class IoTDBSink(BatchingSink):
     def _parse_response(
         self, response: httpx.Response, *, allow_backpressure: bool = False
     ) -> dict[str, Any]:
-        if allow_backpressure and response.status_code in (429, 503):
-            raise SinkBackpressureError(
-                retry_after=_parse_retry_after(response.headers.get("Retry-After"))
-            )
+        if allow_backpressure:
+            self._raise_on_overload(response)
         if response.status_code != 200:
             raise IoTDBSinkException(
                 f"IoTDB request failed with HTTP {response.status_code}: "
@@ -779,6 +903,45 @@ class IoTDBSink(BatchingSink):
                 status_code=response.status_code,
             )
         return data
+
+    @staticmethod
+    def _raise_on_overload(response: httpx.Response):
+        retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+        if response.status_code in _BACKPRESSURE_HTTP_STATUSES:
+            logger.warning(
+                "IoTDB responded with HTTP %s; pausing the partitions for %s seconds",
+                response.status_code,
+                retry_after,
+            )
+            raise SinkBackpressureError(retry_after=retry_after)
+        try:
+            data = response.json()
+        except ValueError:
+            return
+        if not isinstance(data, dict):
+            return
+        code = data.get("code")
+        if code in _BACKPRESSURE_CODES:
+            logger.warning(
+                "IoTDB is overloaded (code %s: %s); pausing the partitions for %s "
+                "seconds",
+                code,
+                data.get("message") or data.get("desc"),
+                retry_after,
+            )
+            raise SinkBackpressureError(retry_after=retry_after)
+
+
+@contextmanager
+def _record_context(location: str) -> Iterator[None]:
+    """Add the Kafka position of the failing record to validation errors."""
+    try:
+        yield
+    except (TypeError, ValueError) as exc:
+        message = str(exc.args[0]) if exc.args else str(exc)
+        if exc.args and isinstance(exc.args[0], str) and location not in message:
+            exc.args = (f"{message} (record at {location})", *exc.args[1:])
+        raise
 
 
 def _find_column(result: _QueryResult, name: str) -> int:
@@ -811,11 +974,77 @@ def _quote_identifier(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
 
 
-def _quote_tree_path(path: str) -> str:
-    return ".".join(
-        segment if _SIMPLE_IDENTIFIER.match(segment) else _quote_identifier(segment)
-        for segment in path.split(".")
-    )
+def _split_tree_path(path: str) -> list[str]:
+    """
+    Split a tree-model path into unquoted node names.
+
+    Segments wrapped in backticks are unquoted (a doubled backtick inside them is
+    an escaped backtick), so dots inside quoted segments are kept.
+    """
+    segments: list[str] = []
+    index = 0
+    length = len(path)
+    while index < length:
+        if path[index] == "`":
+            chars = []
+            index += 1
+            while True:
+                if index >= length:
+                    raise ValueError(f"Unterminated backtick in tree path {path!r}")
+                char = path[index]
+                if char == "`":
+                    if index + 1 < length and path[index + 1] == "`":
+                        chars.append("`")
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                chars.append(char)
+                index += 1
+            segments.append("".join(chars))
+            if index < length:
+                if path[index] != ".":
+                    raise ValueError(f"Invalid tree path {path!r}")
+                index += 1
+                if index == length:
+                    raise ValueError(f"Invalid tree path {path!r}")
+        else:
+            end = path.find(".", index)
+            if end == -1:
+                end = length
+            segment = path[index:end]
+            if not segment or "`" in segment:
+                raise ValueError(f"Invalid tree path {path!r}")
+            segments.append(segment)
+            index = end + 1
+            if end < length and index == length:
+                raise ValueError(f"Invalid tree path {path!r}")
+    return segments
+
+
+def _quote_tree_node(name: str) -> str:
+    if name == "root" or _SIMPLE_IDENTIFIER.match(name):
+        return name
+    return "`" + name.replace("`", "``") + "`"
+
+
+def _format_tree_path(segments: list[str]) -> str:
+    return ".".join(_quote_tree_node(segment) for segment in segments)
+
+
+def _normalize_tree_path(path: str) -> str:
+    try:
+        return _format_tree_path(_split_tree_path(path))
+    except ValueError:
+        return path
+
+
+def _fits_float32(value: float) -> bool:
+    try:
+        struct.pack("<f", value)
+    except OverflowError:
+        return False
+    return True
 
 
 def _parse_datetime(value: Union[datetime, date, str]) -> datetime:
@@ -873,23 +1102,52 @@ def _to_server_timestamp(nanoseconds: int, server_precision: str) -> int:
     return timestamp
 
 
+def _date_to_int(value: date, column_name: str) -> int:
+    if not _MIN_DATE_YEAR <= value.year <= _MAX_DATE_YEAR:
+        raise ValueError(
+            f"DATE value {value.isoformat()!r} for column {column_name!r} is out of "
+            f"range; years {_MIN_DATE_YEAR}-{_MAX_DATE_YEAR} are supported"
+        )
+    return value.year * 10_000 + value.month * 100 + value.day
+
+
 def _to_iotdb_date(value: Any, column_name: str) -> int:
+    # DATE values use the calendar date as written: a timezone-aware datetime or
+    # ISO 8601 string keeps its own local date and is not converted to UTC.
+    if isinstance(value, bool):
+        raise TypeError(
+            f"Value for DATE column {column_name!r} must be an int, date, datetime, "
+            f"or ISO date string, got {type(value)}"
+        )
+    if isinstance(value, int):
+        year, rest = divmod(value, 10_000)
+        month, day = divmod(rest, 100)
+        try:
+            parsed = date(year, month, day)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid DATE value {value!r} for column {column_name!r}; "
+                "expected an integer in YYYYMMDD format"
+            ) from exc
+        return _date_to_int(parsed, column_name)
     if isinstance(value, datetime):
-        value = value.date()
+        return _date_to_int(value.date(), column_name)
     if isinstance(value, date):
-        return int(value.strftime("%Y%m%d"))
+        return _date_to_int(value, column_name)
     if isinstance(value, str):
         text = value.strip()
         try:
             parsed = date.fromisoformat(text)
         except ValueError:
+            if text.endswith(("Z", "z")):
+                text = f"{text[:-1]}+00:00"
             try:
-                parsed = _parse_datetime(text).date()
-            except (TypeError, ValueError) as exc:
+                parsed = datetime.fromisoformat(text).date()
+            except ValueError as exc:
                 raise ValueError(
                     f"Invalid DATE value {value!r} for column {column_name!r}"
                 ) from exc
-        return int(parsed.strftime("%Y%m%d"))
+        return _date_to_int(parsed, column_name)
     raise TypeError(
         f"Value for DATE column {column_name!r} must be an int, date, datetime, "
         f"or ISO date string, got {type(value)}"
