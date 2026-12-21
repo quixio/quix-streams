@@ -21,6 +21,10 @@ from quixstreams.state.metadata import (  # noqa: E402, F401
 # survive restarts.
 TTL_HIGH_WATER_KEY = b"__ttl_high_water_ms__"
 
+# Local seek hint: the committing batch's final sequence number (8 bytes)
+# followed by the inclusive lower bound for the next expiry index scan.
+TTL_SWEEP_START_KEY = b"__ttl_sweep_start__"
+
 # On-disk format-version marker. Bumped whenever the value layout changes in
 # an incompatible way. v3 of the TTL feature uses ``2``; the marker is written
 # only when a partition flips into TTL mode (see ``TTL_ENABLED_KEY``). Stores

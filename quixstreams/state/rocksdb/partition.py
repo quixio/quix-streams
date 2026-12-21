@@ -1,6 +1,7 @@
 import logging
 import os
 import time
+import weakref
 from datetime import timedelta
 from threading import Event
 from typing import (
@@ -70,6 +71,7 @@ from .metadata import (
     TTL_INDEX_CF_NAME,
     TTL_MIGRATION_DONE_KEY,
     TTL_ROLLBACK_ENV_VAR,
+    TTL_SWEEP_START_KEY,
     TTL_SYSTEM_CF_NAME,
 )
 from .open_deadline import OpenDeadline
@@ -365,6 +367,14 @@ class RocksDBStorePartition(StorePartition):
         # ``getattr``: a custom options class written for an earlier release
         # does not have this field.
         self._max_sweep_duration = getattr(self._options, "max_sweep_duration", None)
+        # All committed index keys are >= this inclusive seek bound.
+        # A prepared sweep belongs only to the cache that staged
+        # its deletes, and must not keep an aborted transaction alive.
+        self._sweep_start = b""
+        self._sweep_sequence: Optional[int] = None
+        self._prepared_sweep: Optional[
+            tuple[weakref.ReferenceType[PartitionTransactionCache], bytes]
+        ] = None
         # Time limit for the next sweep, set by the transaction from the
         # checkpoint's time budget. Used when ``max_sweep_duration`` is not set.
         self._sweep_time_limit: Optional[float] = None
@@ -3015,6 +3025,7 @@ class RocksDBStorePartition(StorePartition):
         meta_batch.delete(TTL_ENABLED_KEY, metadata_handle)
         meta_batch.delete(STATE_FORMAT_VERSION_KEY, metadata_handle)
         meta_batch.delete(TTL_HIGH_WATER_KEY, metadata_handle)
+        meta_batch.delete(TTL_SWEEP_START_KEY, metadata_handle)
         meta_batch.delete(TTL_ADOPT_PENDING_KEY, metadata_handle)
         self._write(meta_batch)
         # The flag is gone from disk. Keep the memo honest so a later re-flip of
@@ -4168,6 +4179,7 @@ class RocksDBStorePartition(StorePartition):
         :param changelog_offset: The changelog message offset of the data.
         :param batch: prefilled `rocksdict.WriteBatch`, optional.
         """
+        prefilled = batch is not None
         if batch is None:
             batch = WriteBatch(raw_mode=True)
 
@@ -4235,6 +4247,10 @@ class RocksDBStorePartition(StorePartition):
                 self.get_column_family_handle(METADATA_CF_NAME),
             )
 
+        sequence = None
+        next_start = self._sweep_start
+        if self._prepared_sweep and self._prepared_sweep[0]() is cache:
+            next_start = self._prepared_sweep[1]
         if self.uses_ttl_stamps and not self._ttl_changelog_tombstones:
             # OFF path (escape hatch): local-only sweep, exactly the pre-change
             # behavior. On the ON path (default) eviction + index GC were already
@@ -4243,7 +4259,7 @@ class RocksDBStorePartition(StorePartition):
             # above — main-CF evictions also produced as changelog tombstones —
             # so no sweep runs here. ``staged_*`` tracking above stays for this
             # OFF path.
-            self._run_sweep(
+            next_start = self._run_sweep(
                 batch=batch,
                 staged_default_keys=staged_default_keys,
                 staged_ttl_index_keys=staged_ttl_index_keys,
@@ -4253,6 +4269,27 @@ class RocksDBStorePartition(StorePartition):
         # It may be None if changelog topics are disabled
         if changelog_offset is not None:
             self._update_changelog_offset(batch=batch, offset=changelog_offset)
+        if self.uses_ttl_stamps and not prefilled:
+            # Late writes and same-stamp refreshes can repopulate the range
+            # cleared by this sweep. Include the earliest such key next time.
+            if staged_ttl_index_keys:
+                next_start = min(next_start, min(staged_ttl_index_keys))
+            # A direct CF write between prepare and flush may have inserted
+            # an earlier key. Never certify an old scan with a newer sequence.
+            current_sequence = self._db.latest_sequence_number()
+            if self._sweep_sequence != current_sequence:
+                next_start = b""
+            if next_start:
+                # One sequence number per operation, including this final put.
+                # Any later raw write (replay, rebuild, older library) invalidates
+                # the hint on reopen without needing a second write or a delete.
+                sequence = current_sequence + len(batch) + 1
+                batch.put(
+                    TTL_SWEEP_START_KEY,
+                    int_to_bytes(sequence) + next_start,
+                    self.get_column_family_handle(METADATA_CF_NAME),
+                )
+
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 'Flushing state changes to the disk path="%s" '
@@ -4263,6 +4300,9 @@ class RocksDBStorePartition(StorePartition):
             )
 
         self._write(batch)
+        if self.uses_ttl_stamps and not prefilled:
+            self._sweep_start = next_start
+            self._sweep_sequence = sequence
         if self.uses_ttl_stamps:
             # The batch committed, so any flip flag it carried — the one staged
             # by a flush-time flip, or the re-assert above — is now durable.
@@ -4765,6 +4805,11 @@ class RocksDBStorePartition(StorePartition):
         Write `WriteBatch` to RocksDB
         :param batch: an instance of `rocksdict.WriteBatch`
         """
+        # Raw batches (including replay and rebuilds) may insert anywhere.
+        # Only write() knows enough to restore a tighter bound after commit.
+        self._sweep_start = b""
+        self._sweep_sequence = None
+        self._prepared_sweep = None
         self._db.write(batch)
 
     def get(
@@ -5069,12 +5114,32 @@ class RocksDBStorePartition(StorePartition):
             stopped_by,
         )
 
+    def _sweep_index_keys(
+        self, index_cf: Rdict, read_opt: ReadOptions
+    ) -> Iterator[bytes]:
+        # Direct column-family writes bypass _write(). If the database has
+        # changed since the last checkpoint, scan from the beginning.
+        sequence = self._db.latest_sequence_number()
+        if sequence != self._sweep_sequence:
+            self._sweep_start = b""
+            self._prepared_sweep = None
+        self._sweep_sequence = sequence
+
+        # Rdict.items() hides iterator errors as normal exhaustion. Only
+        # advance to the cutoff after a successful seek and complete scan.
+        iterator = index_cf.iter(read_opt)
+        iterator.seek(self._sweep_start)
+        while iterator.valid():
+            yield iterator.key()
+            iterator.next()
+        iterator.status()
+
     def _run_sweep(
         self,
         batch: WriteBatch,
         staged_default_keys: "set[bytes] | None" = None,
         staged_ttl_index_keys: "set[bytes] | None" = None,
-    ) -> None:
+    ) -> bytes:
         """
         Bounded-budget sweep over the secondary expiry index.
 
@@ -5097,17 +5162,17 @@ class RocksDBStorePartition(StorePartition):
         )
         if self._high_water_ms is None:
             # Cold start: no event-time established yet — skip the sweep.
-            return
+            return self._sweep_start
         if self._adopt_provisional:
             # Provisional-adoption sweep guard: while a COLD-heuristic adoption
             # is provisional (uncorroborated), the sweep is a complete no-op so
             # no misidentified (or past-dated) adopted original is ever deleted
             # before an operator can roll back. Lifted on corroboration.
-            return
+            return self._sweep_start
 
         budget = self._max_evictions_per_flush
         if budget <= 0:
-            return
+            return self._sweep_start
 
         now_ms = self._high_water_ms
         index_cf = self.get_or_create_column_family(TTL_INDEX_CF_NAME)
@@ -5133,15 +5198,13 @@ class RocksDBStorePartition(StorePartition):
         stopped_by = "none"
         started_at = time.monotonic()
         deadline, time_limit_name = self._sweep_deadline(started_at)
-        iterator: Iterator[tuple[bytes, bytes]] = cast(
-            Iterator[tuple[bytes, bytes]],
-            index_cf.items(from_key=b"", read_opt=read_opt),
-        )
         # The budget counts every index-entry VISIT (ghost or genuine), not
         # just evictions, so a store dense with refresh-minted ghost index entries
         # cannot pay more than ``budget`` main-CF point-gets per sweep. Convergent:
         # ghosts shrink each sweep until none remain and cease consuming budget.
-        for index_key, _ in iterator:
+        for index_key in self._sweep_index_keys(index_cf, read_opt):
+            # A budget or deadline break leaves this key unprocessed.
+            next_start = index_key
             if visited >= budget:
                 stopped_by = "max_evictions_per_flush"
                 break
@@ -5212,8 +5275,11 @@ class RocksDBStorePartition(StorePartition):
                 # case the committed read above is stale). Drop only the stale
                 # index pointer; deleting the key would clobber the fresh write.
                 delete_index_if_not_staged(index_key)
+        else:
+            next_start = upper_bound or self._sweep_start
 
         self._log_sweep("evicted", evicted, visited, started_at, stopped_by, now_ms)
+        return next_start
 
     def sweep_expired_into_cache(
         self,
@@ -5281,13 +5347,11 @@ class RocksDBStorePartition(StorePartition):
         stopped_by = "none"
         started_at = time.monotonic()
         deadline, time_limit_name = self._sweep_deadline(started_at)
-        iterator: Iterator[tuple[bytes, bytes]] = cast(
-            Iterator[tuple[bytes, bytes]],
-            index_cf.items(from_key=b"", read_opt=read_opt),
-        )
         # Budget counts every index-entry visit (ghost or genuine), bounding
         # main-CF point-gets to <= budget per sweep (parity with _run_sweep).
-        for index_key, _ in iterator:
+        for index_key in self._sweep_index_keys(index_cf, read_opt):
+            # A budget or deadline break leaves this key unprocessed.
+            next_start = index_key
             if visited >= budget:
                 stopped_by = "max_evictions_per_flush"
                 break
@@ -5341,8 +5405,11 @@ class RocksDBStorePartition(StorePartition):
                 # re-written this flush). Drop only the stale index pointer;
                 # deleting the key would clobber the fresh write.
                 delete_index_if_not_staged(index_key)
+        else:
+            next_start = upper_bound or self._sweep_start
 
         self._log_sweep("tombstoned", evicted, visited, started_at, stopped_by, now_ms)
+        self._prepared_sweep = (weakref.ref(cache), next_start)
 
     def _enforce_format_version(self) -> None:
         """
@@ -5528,6 +5595,18 @@ class RocksDBStorePartition(StorePartition):
             )
             return
         self._high_water_ms = loaded
+
+        # Missing or stale hints only cost a full initial seek. Never seek
+        # beyond the first timestamp that could still be in the future.
+        hint = cast(Optional[bytes], metadata_cf.get(TTL_SWEEP_START_KEY))
+        if (
+            hint is not None
+            and len(hint) >= 16
+            and int_from_bytes(hint[:8]) == self._db.latest_sequence_number()
+            and hint[8:] <= int_to_bytes(loaded + 1)
+        ):
+            self._sweep_start = hint[8:]
+            self._sweep_sequence = int_from_bytes(hint[:8])
 
     def _normalize_replay_value(self, value: bytes) -> tuple[bytes, int]:
         """
