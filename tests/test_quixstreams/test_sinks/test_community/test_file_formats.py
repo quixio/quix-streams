@@ -62,3 +62,44 @@ def test_local_file_sink_serializes_message_key(
         _timestamp=1700000000000,
     )
     assert rows == [expected]
+
+
+@pytest.mark.parametrize("first_compressed", [False, True])
+@pytest.mark.parametrize("change_compression", [False, True])
+def test_local_file_sink_appends_only_to_matching_formats(
+    tmp_path, monkeypatch, first_compressed, change_compression
+):
+    monkeypatch.chdir(tmp_path)
+    output_directory = tmp_path / "data" / "orders" / "0"
+    expected_ids = {}
+
+    for offset, compressed in enumerate(
+        [first_compressed, first_compressed != change_compression]
+    ):
+        format = JSONFormat(compress=compressed)
+        sink = LocalFileSink(append=True, directory="data", format=format)
+        order_id = f"{offset:05d}"
+        sink.add(
+            value={"order_id": order_id},
+            key=order_id,
+            timestamp=1700000000000,
+            headers=[],
+            topic="orders",
+            partition=0,
+            offset=offset,
+        )
+        sink.flush()
+
+        file_offset = offset if change_compression else 0
+        expected_ids.setdefault(
+            f"{file_offset:019d}{format.file_extension}", []
+        ).append(order_id)
+
+    files = sorted(output_directory.iterdir())
+    assert {file.name for file in files} == expected_ids.keys()
+    for file in files:
+        data = file.read_bytes()
+        if file.suffix == ".gz":
+            data = gzip.decompress(data)
+        records = [json.loads(line)["_value"]["order_id"] for line in data.splitlines()]
+        assert records == expected_ids[file.name]
