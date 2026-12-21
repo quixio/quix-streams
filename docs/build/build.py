@@ -144,6 +144,7 @@ doc_map = {
             "quixstreams.sinks.community.pubsub",
             "quixstreams.sinks.community.redis",
             "quixstreams.sinks.community.influxdb1",
+            "quixstreams.sinks.community.iotdb.sink",
             "quixstreams.sinks.community.tdengine.sink",
         ]
     },
