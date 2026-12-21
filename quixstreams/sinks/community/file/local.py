@@ -77,14 +77,21 @@ class LocalFileSink(FileSink):
         return self._existing_file(directory) or directory / self._filename(batch)
 
     def _existing_file(self, directory: Path) -> Optional[Path]:
-        """Find the most recent file in the directory for append mode.
+        """Find the most recent file in the directory matching the format extension.
 
         :param directory: Directory to search for existing files.
-        :return: Path to the most recent file if in append mode and files exist,
-            None otherwise.
+        :return: Path to the most recent matching file if in append mode and one
+            exists, None otherwise.
         """
-        if self._append and (files := sorted(directory.iterdir())):
-            file = files[-1]
-            logger.debug("Found existing file for append: %s", file)
-            return file
+        if self._append:
+            ext = self._format.file_extension
+            files = sorted(
+                path
+                for path in directory.iterdir()
+                if path.is_file() and path.name.endswith(ext)
+            )
+            if files:
+                file = files[-1]
+                logger.debug("Found existing file for append: %s", file)
+                return file
         return None
