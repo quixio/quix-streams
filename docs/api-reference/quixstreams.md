@@ -14076,7 +14076,7 @@ Inverse of :func:`encode_index_key`.
 class RocksDBStorePartition(StorePartition)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L313)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L315)
 
 A base class to access state in RocksDB.
 
@@ -14108,7 +14108,7 @@ it will retry according to `open_max_retries` and `open_retry_backoff` options.
 def high_water_ms() -> Optional[int]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1085)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1095)
 
 Highest record event-time observed by any transaction on this
 partition since the process started, or ``None`` for cold start.
@@ -14122,7 +14122,7 @@ partition since the process started, or ``None`` for cold start.
 def max_evictions_per_flush() -> int
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1093)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1103)
 
 Cap on per-flush sweep evictions.
 
@@ -14135,7 +14135,7 @@ Cap on per-flush sweep evictions.
 def legacy_records_ttl() -> Optional[timedelta]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1098)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1108)
 
 Opt-in TTL applied to pre-existing un-stamped records when TTL is
 enabled on a populated legacy store. ``None`` = reject on populated
@@ -14150,7 +14150,7 @@ store (default); a positive ``timedelta`` = backfill in place.
 def legacy_backfill_chunk_size() -> int
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1107)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1117)
 
 Number of records re-stamped per write-batch during the backfill.
 
@@ -14163,7 +14163,7 @@ Number of records re-stamped per write-batch during the backfill.
 def ttl_changelog_tombstones() -> bool
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1112)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1122)
 
 Whether TTL evictions are produced to the changelog as tombstones
 (default ``True``) or kept local-only (``False`` — the pre-change sweep).
@@ -14178,7 +14178,7 @@ path (see :meth:`sweep_expired_into_cache`).
 def advance_high_water(timestamp: Optional[int]) -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1121)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1131)
 
 Advance the partition's high-water mark monotonically. Called by the
 transaction layer on every TTL-aware ``set`` / ``get`` that carries a
@@ -14192,7 +14192,7 @@ timestamp. Late-arriving timestamps never roll the high-water back.
 def complete_recovery() -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1467)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L1477)
 
 Recovery-finalize hook. Called once by the recovery manager
 after this partition has replayed its changelog up to the high-watermark
@@ -14267,7 +14267,7 @@ stamped) changelog and resumes over exactly the remainder.
 def corroborate_adoption() -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L2834)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L2844)
 
 Adoption corroboration: a live ``state.set(..., ttl=...)`` write
 confirms a PROVISIONAL cold-heuristic adoption is genuine. Called from the
@@ -14299,7 +14299,7 @@ corroboration succeeded).
 def finalize_corroboration_teardown() -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L2873)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L2883)
 
 Deferred, post-commit-barrier teardown of a corroboration.
 
@@ -14318,7 +14318,7 @@ interrupts this step.
 def has_incomplete_ttl_migration() -> bool
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L3707)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L3718)
 
 Whether a durably-recorded legacy-TTL migration is flipped-but-unfinished
 and must be completed by :meth:`complete_recovery`. Consulted by
@@ -14377,7 +14377,7 @@ def write(cache: PartitionTransactionCache,
           batch: Optional[WriteBatch] = None)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4149)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4160)
 
 Write data to RocksDB.
 
@@ -14404,7 +14404,7 @@ attribute check.
 def main_cf_has_user_data() -> bool
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4277)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4317)
 
 Return True if the default column family already contains at least one
 entry. Used by the transaction layer at flush time to decide between
@@ -14421,7 +14421,7 @@ the empty-store flip path and the populated-store auto-backfill path.
 def flip_into_ttl_mode(batch: WriteBatch) -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4288)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4328)
 
 Atomically flip this partition into TTL mode.
 
@@ -14454,7 +14454,7 @@ def backfill_legacy_records(expires_at_ms: int,
                             skip_already_stamped: bool = True) -> int
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4319)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4359)
 
 Provably-complete backfill: census the full default-CF key list FIRST,
 
@@ -14552,7 +14552,7 @@ def get(key: bytes,
         cf_name: str = "default") -> Union[bytes, Literal[Marker.UNDEFINED]]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4770)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4815)
 
 Get a key from RocksDB.
 
@@ -14576,7 +14576,7 @@ def iter_items(lower_bound: bytes,
                cf_name: str = "default") -> Iterator[tuple[bytes, bytes]]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4787)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4832)
 
 Iterate over key-value pairs within a specified range in a column family.
 
@@ -14607,7 +14607,7 @@ An iterator yielding (key, value) tuples.
 def exists(key: bytes, cf_name: str = "default") -> bool
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4857)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4902)
 
 Check if a key is present in the DB.
 
@@ -14628,7 +14628,7 @@ Check if a key is present in the DB.
 def get_changelog_offset() -> Optional[int]
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4868)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4913)
 
 Get offset that the changelog is up-to-date with.
 
@@ -14644,7 +14644,7 @@ offset or `None` if there's no processed offset yet
 def write_changelog_offset(offset: int)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4880)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4925)
 
 Write a new changelog offset to the db.
 
@@ -14663,7 +14663,7 @@ the actual data.
 def close()
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4893)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4938)
 
 Close the underlying RocksDB
 
@@ -14676,7 +14676,7 @@ Close the underlying RocksDB
 def path() -> str
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4947)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4992)
 
 Absolute path to RocksDB database folder
 
@@ -14693,7 +14693,7 @@ file path
 def destroy(cls, path: str)
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4955)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L5000)
 
 Delete underlying RocksDB database
 
@@ -14711,7 +14711,7 @@ The database must be closed first.
 def get_column_family_handle(cf_name: str) -> ColumnFamily
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4965)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L5010)
 
 Get a column family handle to pass to it WriteBatch.
 
@@ -14734,7 +14734,7 @@ instance of `rocksdict.ColumnFamily`
 def get_or_create_column_family(cf_name: str) -> Rdict
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L4980)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L5025)
 
 Get a column family instance.
 
@@ -14757,7 +14757,7 @@ def set_sweep_time_limit(seconds: Optional[float],
                          force: bool = False) -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L5007)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L5052)
 
 Set the time limit in seconds for the next TTL sweep. It is the share
 of the checkpoint's time budget for this partition. An explicit
@@ -14774,7 +14774,7 @@ def sweep_expired_into_cache(cache: PartitionTransactionCache,
                              staged_ttl_index_keys: set[bytes]) -> None
 ```
 
-[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L5218)
+[[VIEW SOURCE]](https://github.com/quixio/quix-streams/blob/main/quixstreams/state/rocksdb/partition.py#L5284)
 
 Prepare-time sweep (the changelog-tombstone ON path).
 
