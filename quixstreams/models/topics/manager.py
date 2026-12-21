@@ -49,12 +49,14 @@ class TopicManager:
         timeout: float = 30,
         create_timeout: float = 60,
         auto_create_topics: bool = True,
+        internal_topic_prefix: str = "",
     ):
         """
         :param topic_admin: an `Admin` instance (required for some functionality)
         :param consumer_group: the consumer group (of the `Application`)
         :param timeout: response timeout (seconds)
         :param create_timeout: timeout for topic creation
+        :param internal_topic_prefix: Prefix for changelog and repartition topic names.
         """
         self._admin = topic_admin
         self._consumer_group = consumer_group
@@ -64,6 +66,7 @@ class TopicManager:
         self._timeout = timeout
         self._create_timeout = create_timeout
         self._auto_create_topics = auto_create_topics
+        self._internal_topic_prefix = internal_topic_prefix
 
     @property
     def topics(self) -> Dict[str, Topic]:
@@ -430,6 +433,12 @@ class TopicManager:
         :return: altered (if an "internal" topic name) or unaltered topic name
         """
         if f"__{self._consumer_group}--" in topic_name:
+            # A repartition topic embedded in a changelog shares its outer prefix.
+            if self._internal_topic_prefix:
+                topic_name = topic_name.replace(
+                    f"{self._internal_topic_prefix}repartition__{self._consumer_group}--",
+                    "repartition.",
+                )
             return topic_name.replace(f"__{self._consumer_group}", "").replace(
                 "--", "."
             )
@@ -446,7 +455,7 @@ class TopicManager:
 
         This naming scheme guarantees uniqueness across all independent `Application`s.
 
-        The internal format is <{TYPE}__{GROUP}--{NAME}--{SUFFIX}>
+        The internal format is <{PREFIX}{TYPE}__{GROUP}--{NAME}--{SUFFIX}>
 
         :param topic_type: topic type, added as prefix (changelog, repartition)
         :param topic_name: name of consumed topic, if exist (app input topic)
@@ -461,7 +470,7 @@ class TopicManager:
             nested_name = self._format_nested_name(topic_name)
             parts = [self._consumer_group, nested_name, suffix]
 
-        return f"{topic_type}__{'--'.join(parts)}"
+        return f"{self._internal_topic_prefix}{topic_type}__{'--'.join(parts)}"
 
     def _create_topic(self, topic: Topic, timeout: float, create_timeout: float):
         """

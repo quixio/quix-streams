@@ -97,6 +97,7 @@ class TopicManagerFactory(Protocol):
         timeout: float = 30,
         create_timeout: float = 60,
         auto_create_topics: bool = True,
+        internal_topic_prefix: str = "",
     ) -> TopicManager: ...
 
 
@@ -160,6 +161,7 @@ class Application:
         producer_poll_timeout: float = 0.0,
         loglevel: Optional[Union[int, LogLevel]] = "INFO",
         auto_create_topics: bool = True,
+        internal_topic_prefix: str = "",
         use_changelog_topics: bool = True,
         auto_recover_from_source_offset_out_of_range: bool = True,
         state_recovery_offset_reset: StateRecoveryOffsetReset = "earliest",
@@ -227,6 +229,9 @@ class Application:
             Default - `"INFO"`.
         :param auto_create_topics: Create all `Topic`s made via Application.topic()
             Default - `True`
+        :param internal_topic_prefix: Prefix for generated changelog and repartition
+            topic names, including any separator (e.g. `"dev-"`). Default - `""`.
+            If you supply a custom `topic_manager`, set the prefix on that manager.
         :param use_changelog_topics: Use changelog topics to back stateful operations
             Default - `True`
         :param auto_recover_from_source_offset_out_of_range: If `True`, stateful
@@ -378,6 +383,7 @@ class Application:
             consumer_poll_timeout=consumer_poll_timeout,
             producer_poll_timeout=producer_poll_timeout,
             auto_create_topics=auto_create_topics,
+            internal_topic_prefix=internal_topic_prefix,
             request_timeout=request_timeout,
             topic_create_timeout=topic_create_timeout,
             state_dir=state_dir,
@@ -508,6 +514,7 @@ class Application:
             timeout=self._config.request_timeout,
             create_timeout=self._config.topic_create_timeout,
             auto_create_topics=self._config.auto_create_topics,
+            internal_topic_prefix=self._config.internal_topic_prefix,
         )
 
     def topic(
@@ -1435,6 +1442,7 @@ class ApplicationConfig(BaseSettings):
     consumer_poll_timeout: float = 1.0
     producer_poll_timeout: float = 0.0
     auto_create_topics: bool = True
+    internal_topic_prefix: str = ""
     request_timeout: float = 30
     topic_create_timeout: float = 60
     state_dir: Path = Path("state")

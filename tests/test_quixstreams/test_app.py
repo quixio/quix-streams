@@ -455,6 +455,35 @@ class TestApplication:
         with pytest.raises(TopicNotFoundError):
             app.topic(name=str(uuid.uuid4()))
 
+    @pytest.mark.parametrize("prefix", ["", "dev-"])
+    def test_internal_topic_prefix(self, prefix, monkeypatch, tmp_path):
+        app = Application(
+            broker_address="localhost:9092",
+            consumer_group="events",
+            state_dir=tmp_path,
+            auto_create_topics=False,
+            internal_topic_prefix=prefix,
+        )
+        config = TopicConfig(
+            num_partitions=2, replication_factor=1, extra_config={"retention.ms": "-1"}
+        )
+        existing = {
+            "orders": config,
+            f"{prefix}repartition__events--orders--customer": config,
+            f"{prefix}changelog__events--repartition.orders.customer--default": config,
+        }
+        monkeypatch.setattr(
+            app._topic_manager._admin,
+            "inspect_topics",
+            lambda topics, **_: {name: existing.get(name) for name in topics},
+        )
+
+        orders = app.topic("orders")
+        grouped = app.dataframe(orders).group_by("customer")
+        grouped.update(lambda value, state: state.set("last", value), stateful=True)
+
+        assert app._topic_manager.all_topics.keys() == existing.keys()
+
     def test_consumer_extra_config(self, app_factory):
         """
         Some configs like `enable.auto.offset.store` are overridable and others are not

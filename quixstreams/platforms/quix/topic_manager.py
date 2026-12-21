@@ -42,6 +42,7 @@ class QuixTopicManager(TopicManager):
         timeout: float = 30,
         create_timeout: float = 60,
         auto_create_topics: bool = True,
+        internal_topic_prefix: str = "",
     ):
         """
         :param topic_admin: an `Admin` instance
@@ -49,6 +50,7 @@ class QuixTopicManager(TopicManager):
             generated for you.
         :param timeout: response timeout (seconds)
         :param create_timeout: timeout for topic creation
+        :param internal_topic_prefix: Prefix for changelog and repartition topic names.
         """
         super().__init__(
             topic_admin=topic_admin,
@@ -58,6 +60,7 @@ class QuixTopicManager(TopicManager):
             timeout=timeout,
             create_timeout=create_timeout,
             auto_create_topics=auto_create_topics,
+            internal_topic_prefix=internal_topic_prefix,
         )
         self._quix_config_builder = quix_config_builder
 
@@ -140,7 +143,7 @@ class QuixTopicManager(TopicManager):
         For Quix Cloud, the original topic name passed by the user (rather than
         the topic id as returned by the get/create) is used to construct it.
 
-        The internal format is <{TYPE}__{GROUP}--{NAME}--{SUFFIX}>
+        The internal format is <{PREFIX}{TYPE}__{GROUP}--{NAME}--{SUFFIX}>
 
         :param topic_type: topic type, added as prefix (changelog, repartition)
         :param topic_name: name of consumed topic (app input topic)
