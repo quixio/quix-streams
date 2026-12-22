@@ -247,7 +247,8 @@ class TopicManager:
         Create and register a changelog topic for the given "stream_id" and store name.
 
         If the topic already exists, validate that the partition count
-        is the same as requested.
+        is the same as requested. Reject a topic already registered to a
+        different stream or store in this manager.
 
         In general, users should NOT need this; an Application knows when/how to
         generate changelog topics. To turn off changelogs, init an Application with
@@ -260,11 +261,14 @@ class TopicManager:
 
         :return: `Topic` object (which is also stored on the TopicManager)
         """
+
+        topic_name = self._internal_name("changelog", stream_id, store_name)
+        self._validate_changelog_owner(topic_name, stream_id, store_name)
         # Always enable compaction for changelog topics
         config.extra_config.update({"cleanup.policy": "compact"})
 
         topic = Topic(
-            name=self._internal_name("changelog", stream_id, store_name),
+            name=topic_name,
             key_serializer="bytes",
             value_serializer="bytes",
             key_deserializer="bytes",
@@ -280,6 +284,10 @@ class TopicManager:
                 f"expected {config.num_partitions}, "
                 f'got {topic.broker_config.num_partitions}"'
             )
+
+        # Quix Cloud can map the requested name to a different broker ID.
+        if topic.name != topic_name:
+            self._validate_changelog_owner(topic.name, stream_id, store_name)
 
         self._changelog_topics.setdefault(stream_id, {})[store_name] = topic
         return topic
@@ -356,6 +364,21 @@ class TopicManager:
         if not topics:
             raise ValueError("At least one Topic must be passed")
         return stream_id_from_strings(*(t.name for t in topics))
+
+    def _validate_changelog_owner(
+        self, topic_name: str, stream_id: Optional[str], store_name: str
+    ) -> None:
+        # _format_nested_name can map different stream IDs to the same topic.
+        for owner, stores in self._changelog_topics.items():
+            for name, existing in stores.items():
+                if (owner, name) == (stream_id, store_name):
+                    continue
+                if topic_name in (existing.name, existing.quix_name):
+                    raise TopicConfigurationMismatch(
+                        f"Changelog topic {topic_name!r} already belongs to "
+                        f"store {name!r} on stream {owner!r}. Choose a distinct "
+                        "repartition or store name."
+                    )
 
     def _validate_topic_name(self, name: str) -> None:
         """

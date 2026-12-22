@@ -135,6 +135,9 @@ With `StreamingDataFrame.group_by()`, there are two options:
     - `StreamingDataFrame.group_by(lambda row: row["column_X"], name="col-X")`
     - the `name` field is required for this and must be unique per `.group_by()`
 
+Stateful groups must have distinct changelog names after normalization.
+For example, `a.b` and `a--b` produce the same changelog name when grouping the same input.
+
 > NOTE: Your message value must be valid json (like a dict) for `.group_by()`. See 
 > "Advanced Usage" for using other message value formats.
 
