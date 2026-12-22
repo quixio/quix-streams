@@ -203,7 +203,7 @@ class TopicManager:
     def repartition_topic(
         self,
         operation: str,
-        stream_id: str,
+        stream_id: Optional[str],
         config: TopicConfig,
         value_deserializer: DeserializerType = "json",
         key_deserializer: DeserializerType = "json",
@@ -214,7 +214,7 @@ class TopicManager:
         Create an internal repartition topic.
 
         :param operation: name of the GroupBy operation (column name or user-defined).
-        :param stream_id: stream id.
+        :param stream_id: stream id; `None` names the topic after the operation alone.
         :param config: a config for the repartition topic.
         :param value_deserializer: a deserializer type for values; default - JSON
         :param key_deserializer: a deserializer type for keys; default - JSON

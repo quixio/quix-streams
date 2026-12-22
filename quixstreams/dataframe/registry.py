@@ -87,12 +87,13 @@ class DataFrameRegistry:
                 "Subsequent (nested) `SDF.group_by()` operations are not allowed."
             )
 
+        duplicate_message = (
+            "This `group_by()` stream already exists. If you supplied "
+            "`repartition`, choose a unique `Repartition.name`. "
+            "Otherwise, set a unique `name`."
+        )
         if new_sdf.stream_id in self._repartition_origins:
-            raise GroupByDuplicate(
-                "An `SDF.group_by()` operation appears to be the same as another, "
-                "either from using the same column or name parameter; "
-                "adjust by setting a unique name with `SDF.group_by(name=<NAME>)` "
-            )
+            raise GroupByDuplicate(duplicate_message)
 
         self._repartition_origins.add(new_sdf.stream_id)
 
@@ -100,11 +101,7 @@ class DataFrameRegistry:
             try:
                 self.register_root(new_sdf)
             except StreamingDataFrameDuplicate:
-                raise GroupByDuplicate(
-                    "An `SDF.group_by()` operation appears to be the same as another, "
-                    "either from using the same column or name parameter; "
-                    "adjust by setting a unique name with `SDF.group_by(name=<NAME>)` "
-                )
+                raise GroupByDuplicate(duplicate_message)
 
     def compose_all(
         self, sink: Optional[VoidExecutor] = None
@@ -130,10 +127,18 @@ class DataFrameRegistry:
         This mapping is later used to match topics to state stores
         during assignment and commits.
 
-        The same stream id can be registered multiple times.
+        Clones can register the same stream id for the same set of topics.
         :param stream_id: stream id of StreamingDataFrame
         :param topic_names: list of topics to map the stream id with
         """
+        # A concatenated stream ID can equal a named repartition topic.
+        # Combining their assignments would also combine their state and offsets.
+        registered = self._stream_ids_to_topics.get(stream_id)
+        if registered is not None and registered != set(topic_names):
+            raise StreamingDataFrameDuplicate(
+                f"Stream ID {stream_id!r} already belongs to topics {sorted(registered)}. "
+                "Choose a distinct repartition or source topic name."
+            )
         for topic_name in topic_names:
             self._topics_to_stream_ids.setdefault(topic_name, set()).add(stream_id)
             self._stream_ids_to_topics.setdefault(stream_id, set()).add(topic_name)
