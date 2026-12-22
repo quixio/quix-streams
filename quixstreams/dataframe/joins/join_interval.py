@@ -61,12 +61,16 @@ class IntervalJoin(Join):
         backward_ms = self._backward_ms
         forward_ms = self._forward_ms
 
+        # A left record at "t" matches the right records in
+        # [t - backward_ms, t + forward_ms]. Records are not always processed in
+        # timestamp order, so both sides search the whole interval. Each pair is
+        # emitted once, by whichever of its two records is processed last.
         def left_func(value, key, timestamp, headers):
             tx(left).set_for_timestamp(timestamp=timestamp, value=value, prefix=key)
 
             if right_values := tx(right).get_interval(
                 start=timestamp - backward_ms,
-                end=timestamp + 1,  # +1 because end is exclusive
+                end=timestamp + forward_ms + 1,  # +1 because end is exclusive
                 prefix=key,
             ):
                 return [merger(value, right_value) for right_value in right_values]
@@ -77,7 +81,7 @@ class IntervalJoin(Join):
 
             if left_values := tx(left).get_interval(
                 start=timestamp - forward_ms,
-                end=timestamp + 1,  # +1 because end is exclusive
+                end=timestamp + backward_ms + 1,  # +1 because end is exclusive
                 prefix=key,
             ):
                 return [merger(left_value, value) for left_value in left_values]

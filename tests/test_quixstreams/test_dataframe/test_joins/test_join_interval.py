@@ -107,6 +107,112 @@ class TestStreamingDataFrameJoinInterval:
                     ),
                 ],
             ),
+            # Forward interval, right messages processed first:
+            # Left message with the timestamp 7 matches the stored right
+            # message 10 from the interval 7-10, but not the right message 11
+            Case(
+                backward_ms=0,
+                forward_ms=3,
+                messages=[
+                    Message(topic="right", timestamp=10, value={"right": 10}),
+                    Message(topic="right", timestamp=11, value={"right": 11}),
+                    Message(
+                        topic="left",
+                        timestamp=7,
+                        value={"left": 7},
+                        expected=[Message(timestamp=7, value={"left": 7, "right": 10})],
+                    ),
+                ],
+            ),
+            # Backward interval, left message processed first:
+            # Right message with the timestamp 7 matches the stored left
+            # message 10 (the right message is in its interval 7-10),
+            # but the right message 6 does not
+            Case(
+                backward_ms=3,
+                forward_ms=0,
+                messages=[
+                    Message(topic="left", timestamp=10, value={"left": 10}),
+                    Message(topic="right", timestamp=6, value={"right": 6}),
+                    Message(
+                        topic="right",
+                        timestamp=7,
+                        value={"right": 7},
+                        expected=[Message(timestamp=7, value={"left": 10, "right": 7})],
+                    ),
+                ],
+            ),
+            # Left join, right message processed first:
+            # Left message is emitted with the stored right match,
+            # not without a match
+            Case(
+                how="left",
+                backward_ms=3,
+                forward_ms=3,
+                messages=[
+                    Message(topic="right", timestamp=22, value={"right": 22}),
+                    Message(
+                        topic="left",
+                        timestamp=20,
+                        value={"left": 20},
+                        expected=[
+                            Message(timestamp=20, value={"left": 20, "right": 22})
+                        ],
+                    ),
+                ],
+            ),
+            # Right join, left message processed first:
+            # Right message is emitted with the stored left match,
+            # not without a match
+            Case(
+                how="right",
+                backward_ms=3,
+                forward_ms=3,
+                messages=[
+                    Message(topic="left", timestamp=22, value={"left": 22}),
+                    Message(
+                        topic="right",
+                        timestamp=20,
+                        value={"right": 20},
+                        expected=[
+                            Message(timestamp=20, value={"left": 22, "right": 20})
+                        ],
+                    ),
+                ],
+            ),
+            # Out of order on both sides: each matching pair is emitted
+            # exactly once, by whichever of its two messages comes last
+            Case(
+                backward_ms=3,
+                forward_ms=3,
+                messages=[
+                    Message(topic="right", timestamp=22, value={"right": 22}),
+                    Message(
+                        topic="left",
+                        timestamp=20,
+                        value={"left": 20},
+                        expected=[
+                            Message(timestamp=20, value={"left": 20, "right": 22})
+                        ],
+                    ),
+                    Message(
+                        topic="right",
+                        timestamp=18,
+                        value={"right": 18},
+                        expected=[
+                            Message(timestamp=18, value={"left": 20, "right": 18})
+                        ],
+                    ),
+                    Message(
+                        topic="left",
+                        timestamp=24,
+                        value={"left": 24},
+                        expected=[
+                            Message(timestamp=24, value={"left": 24, "right": 22})
+                        ],
+                    ),
+                ],
+            ),
             # Backward and forward interval.
             # Multiple right messages with the same timestamp.
             Case(
