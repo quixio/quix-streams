@@ -226,7 +226,7 @@ sdf = sdf[["total_quantity"]]
 
 Of course, we follow the `.group_by()` with a [stateful aggregation](advanced/stateful-processing.md).
 
->***NOTE:*** a `name` is required for a custom `.group_by()` function, as seen here!
+>***NOTE:*** a `name` or `repartition` is required for a custom `.group_by()` function, as seen here!
 
 Together, this generates data like:
 
@@ -275,19 +275,21 @@ Here is some supplemental information around how
 
 ### GroupBy limitations
 
-`GroupBy` is limited to one use per `StreamingDataFrame`. This is because each `group_by()` routes messages through an internal repartition topic. Chaining multiple `group_by()` calls would require multiple intermediate topics, which is not currently supported. If you need to regroup by multiple dimensions, create separate `StreamingDataFrame` pipelines.
+`GroupBy` is limited to one use per `StreamingDataFrame`. If you need to regroup by multiple dimensions, create separate `StreamingDataFrame` pipelines.
 
 ### How GroupBy works
-Each `GroupBy` operation is facilitated by a unique, internally managed 
-"repartition" topic. By default, its settings are inherited from its origin topic and 
-is created automatically.
 
-The `Application` automatically subscribes to it and knows where in the `StreamingDataFrame` 
-pipeline to start from based on a consumed message's topic origin.
+With multiple partitions, Quix writes messages with their new keys to an
+internal Kafka topic called the repartition topic. Quix creates this topic
+using settings inherited from the inputs and subscribes to it automatically.
+Processing resumes after `group_by()` when the application reads the messages back.
+
+With one partition, Quix normally changes the key in memory. Passing
+`repartition` [creates a topic even with one partition](#what-changes-with-one-partition).
 
 ### Message Processing Order
 
-Because `GroupBy` uses an internal topic, there are three (related) side effects to be aware of: 
+When `GroupBy` uses an internal topic, there are three side effects to be aware of:
 
 - message processing will likely begin on one application instance and finish on another
 - messages will likely finish processing in a different order than they arrived
@@ -314,3 +316,48 @@ sdf = sdf.group_by(
     key_serializer="string"
 )
 ```
+
+## Keeping a group stable when inputs change
+
+Suppose your application uses `consumer_group="matching"` and groups
+appointments and arrivals by site. You plan to add a third input later.
+You want the application to remember existing appointments after the change.
+
+```python
+from quixstreams.dataframe.repartition import Repartition
+
+events = appointments.concat(arrivals)
+by_site = events.group_by("site_id", repartition=Repartition(name="by-site"))
+```
+
+With `name="by-site"`, Quix includes the input names in the repartition
+topic. Adding a third input changes the topic name and the name of the
+changelog Quix reads to restore saved appointments.
+
+With `repartition=Repartition(name="by-site")`, Quix writes events to
+`repartition__matching--by-site`. The `matching` part comes from the
+application's consumer group. Adding or removing an input leaves both
+the repartition topic and the changelog names unchanged.
+
+### What changes with one partition?
+
+With one partition, Quix normally changes the key in memory. To recover
+after a restart, it tracks how far it has read in each input topic.
+If you remove an input, the saved progress can refer to a topic the
+application no longer reads, and recovery can fail.
+
+With `repartition`, Quix writes each event to the repartition topic
+and reads it back, even with one partition. This costs one extra Kafka
+write and read per event. Quix can then restore the grouped state using
+its position in that one topic, even if you remove an input.
+
+### Choosing a name
+
+Choose distinct names for each group. For example, `a--b` and `a.b`
+produce the same nested changelog name, so avoid using them together.
+Pass either `name` or `repartition`. Supplying both raises `ValueError`.
+
+Changing an existing topic name requires migrating or rebuilding state.
+To keep an existing multi-partition topic, use its exact suffix after
+`repartition__<consumer_group>--` and verify both topic names before deploying.
+Keep partition counts, key encoding and the state schema compatible.

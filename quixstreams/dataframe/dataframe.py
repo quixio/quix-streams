@@ -63,6 +63,7 @@ from .joins import AsOfJoin, AsOfJoinHow, IntervalJoin, IntervalJoinHow, OnOverl
 from .joins.lookups import BaseField, BaseLookup, LookupBuffer
 from .joins.lookups.buffer_node import BufferTransformFunction
 from .registry import DataFrameRegistry
+from .repartition import Repartition
 from .series import StreamingSeries
 from .utils import ensure_milliseconds
 from .windows import (
@@ -516,6 +517,8 @@ class StreamingDataFrame:
         key_deserializer: DeserializerType = ...,
         value_serializer: SerializerType = ...,
         key_serializer: SerializerType = ...,
+        *,
+        repartition: None = ...,
     ) -> "StreamingDataFrame": ...
 
     @overload
@@ -527,6 +530,21 @@ class StreamingDataFrame:
         key_deserializer: DeserializerType = ...,
         value_serializer: SerializerType = ...,
         key_serializer: SerializerType = ...,
+        *,
+        repartition: None = ...,
+    ) -> "StreamingDataFrame": ...
+
+    @overload
+    def group_by(
+        self,
+        key: Union[str, Callable[[Any], Any]],
+        name: None = ...,
+        value_deserializer: DeserializerType = ...,
+        key_deserializer: DeserializerType = ...,
+        value_serializer: SerializerType = ...,
+        key_serializer: SerializerType = ...,
+        *,
+        repartition: Repartition,
     ) -> "StreamingDataFrame": ...
 
     def group_by(
@@ -537,6 +555,8 @@ class StreamingDataFrame:
         key_deserializer: DeserializerType = "json",
         value_serializer: SerializerType = "json",
         key_serializer: SerializerType = "json",
+        *,
+        repartition: Optional[Repartition] = None,
     ) -> "StreamingDataFrame":
         """
         "Groups" messages by re-keying them via the provided group_by operation
@@ -549,8 +569,14 @@ class StreamingDataFrame:
 
         `.groupby()` can only be performed once per `StreamingDataFrame` instance.
 
-        >**NOTE:** group_by generates a new topic with the `"repartition__"` prefix
-            that copies the settings of original topics.
+        >**NOTE:** With a single partition, Quix normally changes keys in memory.
+            Passing `repartition` always creates a Kafka topic, so recovery tracks
+            progress in that topic even when an input is removed.
+
+        >**NOTE:** By default, the repartition topic and the state stores of the
+            grouped `StreamingDataFrame` are named after the topics the data comes from,
+            so they change when another topic is concatenated to it. Pass
+            `repartition=Repartition(name="by-site")` to name them independently of the source topics.
 
         Example Snippet:
 
@@ -573,37 +599,43 @@ class StreamingDataFrame:
         :param key: how the new key should be generated from the message value;
             requires a column name (string) or a callable that takes the message value.
         :param name: a name for the op (must be unique per group-by), required if `key`
-            is a custom callable.
+            is a custom callable and no `repartition` is given.
         :param value_deserializer: a deserializer type for values; default - JSON
         :param key_deserializer: a deserializer type for keys; default - JSON
         :param value_serializer: a serializer type for values; default - JSON
         :param key_serializer: a serializer type for keys; default - JSON
+        :param repartition: Explicit configuration for the repartition topic.
+            Use instead of `name`. The topic is named
+            `repartition__<consumer_group>--<repartition.name>`.
 
         :return: a clone with this operation added (assign to keep its effect).
         """
         if not key:
             raise ValueError('Parameter "key" cannot be empty')
 
-        operation = name
+        if repartition is not None and name is not None:
+            raise ValueError('Specify either "name" or "repartition", not both')
+
+        operation = repartition.name if repartition is not None else name
         if not operation and isinstance(key, str):
             operation = key
 
         if not operation:
             raise ValueError(
-                'group_by requires "name" parameter when "key" is a function'
+                'group_by requires "name" or "repartition" when "key" is a function'
             )
 
         # Generate a config for the new repartition topic based on the underlying topics
         repartition_config = self._topic_manager.derive_topic_config(self._topics)
 
-        # If the topic has only one partition, we don't need a repartition topic
-        # we can directly change the messages key as they all go to the same partition.
-        if repartition_config.num_partitions == 1:
+        # Named groups need a stable offset source for changelog recovery,
+        # even when only one partition would otherwise allow local re-keying.
+        if repartition_config.num_partitions == 1 and repartition is None:
             return self._single_partition_groupby(operation, key)
 
         groupby_topic = self._topic_manager.repartition_topic(
             operation=operation,
-            stream_id=self.stream_id,
+            stream_id=None if repartition is not None else self.stream_id,
             config=repartition_config,
             key_serializer=key_serializer,
             value_serializer=value_serializer,
