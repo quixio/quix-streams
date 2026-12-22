@@ -429,9 +429,9 @@ class TestSilenceChattyLoggers:
         silence_chatty_loggers()
 
         for name in self._SILENCED:
-            assert (
-                _logging.getLogger(name).level == _logging.WARNING
-            ), f"{name} not raised to WARNING"
+            assert _logging.getLogger(name).level == _logging.WARNING, (
+                f"{name} not raised to WARNING"
+            )
 
     def test_setup_silences_when_flag_is_true(self, sink_factory, mock_blob_client):
         import logging as _logging
@@ -2895,3 +2895,94 @@ class TestRegistrationRetry:
 
         with pytest.raises(RuntimeError, match="no catalog client"):
             sink._post_add_files({"files": []})
+
+
+class TestDataHierarchyDeclaration:
+    """``data_hierarchy`` says what the partition levels MEAN (session,
+    subsection, parameters). It is recorded on the table for consumers and,
+    like the ordering columns, only filled in when the table has none: the
+    lake console's Settings page edits it too (sc-78095)."""
+
+    HIVE = ["field1", "year", "~field2"]
+
+    def test_declared_on_a_new_table(
+        self, sink_factory, sample_batch, mock_blob_client, mock_catalog_client
+    ):
+        sink = sink_factory(
+            catalog_url="http://catalog:8080",
+            hive_columns=self.HIVE,
+            data_hierarchy={
+                "session": "field1",
+                "subsection": "year",
+                "parameters": "field2",
+            },
+        )
+        sink._catalog = mock_catalog_client
+        sink.write(sample_batch())
+
+        properties = mock_catalog_client.put.call_args.kwargs["json"]["properties"]
+        assert properties["data_hierarchy"] == {
+            "session": "field1",
+            "subsection": {"from": "year", "to": "year"},
+            "parameters": "field2",
+        }
+
+    def test_absent_when_not_configured(
+        self, sink_factory, sample_batch, mock_blob_client, mock_catalog_client
+    ):
+        sink = sink_factory(catalog_url="http://catalog:8080", hive_columns=self.HIVE)
+        sink._catalog = mock_catalog_client
+        sink.write(sample_batch())
+
+        properties = mock_catalog_client.put.call_args.kwargs["json"]["properties"]
+        assert "data_hierarchy" not in properties
+
+    def test_filled_in_on_an_existing_table_without_one(
+        self, sink_factory, sample_batch, mock_blob_client
+    ):
+        sink = sink_factory(
+            catalog_url="http://catalog:8080",
+            data_hierarchy={"session": "field1"},
+            hive_columns=["field1"],
+        )
+        sink._catalog = TestStatsColumnsDeclaration._existing_catalog(
+            {"timestamp_column": "ts_ms"}
+        )
+        sink.write(sample_batch())
+
+        assert TestStatsColumnsDeclaration._patches(sink._catalog) == [
+            {"data_hierarchy": {"session": "field1"}}
+        ]
+
+    def test_never_overwrites_the_operators_choice(
+        self, sink_factory, sample_batch, mock_blob_client
+    ):
+        sink = sink_factory(
+            catalog_url="http://catalog:8080",
+            data_hierarchy={"session": "field1"},
+            hive_columns=["field1"],
+        )
+        sink._catalog = TestStatsColumnsDeclaration._existing_catalog(
+            {
+                "timestamp_column": "ts_ms",
+                "data_hierarchy": {"session": "operator_choice"},
+            }
+        )
+        sink.write(sample_batch())
+
+        sink._catalog.patch.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"session": "nope"},  # not a hive column
+            {"sessions": "field1"},  # unknown field
+            {"session": "year", "subsection": "field1"},  # subsection above session
+            {"subsection": {"from": "field2", "to": "year"}},  # from below to
+            {"session": "field2", "parameters": "field1"},  # parameters above session
+            {"subsection": {"to": "year"}},  # no from
+        ],
+    )
+    def test_a_wrong_declaration_fails_at_construction(self, sink_factory, bad):
+        with pytest.raises(ValueError):
+            sink_factory(hive_columns=self.HIVE, data_hierarchy=bad)

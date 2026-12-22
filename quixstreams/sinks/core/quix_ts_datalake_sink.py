@@ -105,6 +105,78 @@ def silence_chatty_loggers() -> None:
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
+def normalize_data_hierarchy(
+    value: Optional[Dict[str, Any]], levels: List[str]
+) -> Optional[Dict[str, Any]]:
+    """``data_hierarchy`` as the lakehouse stores it, or None when nothing is set.
+
+    Each named level must be one of *levels* (the sink's partition tree, top
+    down) and they must go DOWN the tree: session above the subsection, the
+    subsection above the parameters. A mistake here is a configuration error,
+    so it raises at construction instead of writing a declaration the lake
+    console would refuse.
+    """
+    if not value:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("data_hierarchy must be a dict")
+    unknown = set(value) - {"session", "subsection", "parameters"}
+    if unknown:
+        raise ValueError(f"unknown data_hierarchy field(s): {sorted(unknown)}")
+
+    def name(field: str, v: Any) -> Optional[str]:
+        if v in (None, ""):
+            return None
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError(f"data_hierarchy.{field} must be a partition column name")
+        v = v.strip()
+        if levels and v not in levels:
+            raise ValueError(
+                f"data_hierarchy.{field}: '{v}' is not one of hive_columns {levels}"
+            )
+        return v
+
+    out: Dict[str, Any] = {}
+    session = name("session", value.get("session"))
+    params = name("parameters", value.get("parameters"))
+    sub = value.get("subsection")
+    if isinstance(sub, str):
+        sub = {"from": sub, "to": sub}
+    if sub:
+        if not isinstance(sub, dict):
+            raise ValueError(
+                "data_hierarchy.subsection must be {'from', 'to'} or a column"
+            )
+        lo = name("subsection.from", sub.get("from"))
+        hi = name("subsection.to", sub.get("to")) or lo
+        if lo is None:
+            raise ValueError("data_hierarchy.subsection needs a 'from' column")
+        out["subsection"] = {"from": lo, "to": hi}
+    if session:
+        out["session"] = session
+    if params:
+        out["parameters"] = params
+
+    if levels:
+        pos = {c: i for i, c in enumerate(levels)}
+        chain = []
+        if session:
+            chain.append(("session", pos[session]))
+        if "subsection" in out:
+            lo_i, hi_i = pos[out["subsection"]["from"]], pos[out["subsection"]["to"]]
+            if lo_i > hi_i:
+                raise ValueError("data_hierarchy.subsection: 'from' is below 'to'")
+            chain += [("subsection", lo_i), ("subsection", hi_i)]
+        if params:
+            chain.append(("parameters", pos[params]))
+        for (a, pa), (b, pb) in zip(chain, chain[1:]):
+            if a != b and pa >= pb:
+                raise ValueError(
+                    f"data_hierarchy: the {a} level must be above the {b} level"
+                )
+    return out or None
+
+
 class QuixTSDataLakeSink(BatchingSink):
     """
     Writes Kafka batches directly to blob storage as Hive-partitioned Parquet files,
@@ -161,6 +233,17 @@ class QuixTSDataLakeSink(BatchingSink):
         computes stats for every numeric and timestamp column in each written
         file (cheap — the batch is already in memory). Pass an explicit list to
         restrict the set and bound catalog storage on very wide tables.
+    :param data_hierarchy: Optional declaration of what the partition levels
+        MEAN, recorded on the table as ``properties.data_hierarchy`` for
+        consumers (the lake console, QuixLab): ``{"session": "test_run",
+        "subsection": {"from": "test_case", "to": "test_case"},
+        "parameters": "sensor_name"}``. ``session`` is the deepest level that
+        still names one session, ``subsection`` the levels below it that split
+        a session into parts (a plain string means one level), ``parameters``
+        the level where the parameter / sensor structure begins. Every field
+        is optional and must name a ``hive_columns`` entry, top down. Like the
+        ordering columns it is only FILLED IN on an existing table that has
+        none: an operator can change it in the lake console's Settings page.
     :param stream_timeout_ms: Optional **per-key** silence threshold in
         milliseconds. Paired with ``on_stream_timeout``; both must be
         provided to enable the feature. See
@@ -215,6 +298,7 @@ class QuixTSDataLakeSink(BatchingSink):
         max_workers: int = 10,
         stats_columns: Optional[List[str]] = None,
         row_group_rows: Optional[int] = None,
+        data_hierarchy: Optional[Dict[str, Any]] = None,
         stream_timeout_ms: Optional[int] = None,
         on_stream_timeout: Optional[Callable[[Any], None]] = None,
         silence_azure_http_logs: bool = True,
@@ -282,6 +366,11 @@ class QuixTSDataLakeSink(BatchingSink):
         # growth on very wide tables. Stats ride along with each add-files
         # entry as ``column_stats`` and are consumed by the catalog's pruning.
         self._stats_columns = set(stats_columns) if stats_columns else None
+
+        # What the levels mean (session / subsection / parameters), for consumers.
+        self._data_hierarchy = normalize_data_hierarchy(
+            data_hierarchy, self._partition_spec_order
+        )
 
         # Parquet row-group size: a fixed, configurable row count.
         if row_group_rows is not None and int(row_group_rows) < 1:
@@ -1326,6 +1415,8 @@ class QuixTSDataLakeSink(BatchingSink):
         # table exactly the stats the operator excluded here.
         if self._stats_columns is not None:
             properties["stats_columns"] = sorted(self._stats_columns)
+        if self._data_hierarchy:
+            properties["data_hierarchy"] = dict(self._data_hierarchy)
 
         # Create table with minimal schema (will be inferred from data)
         create_response = self._catalog.put(
@@ -1376,7 +1467,7 @@ class QuixTSDataLakeSink(BatchingSink):
           back to "no restriction"). Without it on the table, the lakehouse's
           own rewrites read footers and record a zone map for every numeric and
           timestamp column, undoing the restriction on the next compaction.
-        * ``timestamp_column`` / ``sort_column`` are FILLED IN only when the
+        * ``timestamp_column`` / ``sort_column`` / ``data_hierarchy`` are FILLED IN only when the
           table has none. They are also settable by an operator in the lakehouse
           console, and a sink restart must not overwrite a deliberate choice
           made there.
@@ -1407,6 +1498,7 @@ class QuixTSDataLakeSink(BatchingSink):
         for key, value in (
             ("timestamp_column", self.timestamp_column),
             ("sort_column", self.sort_column),
+            ("data_hierarchy", self._data_hierarchy),
         ):
             if value and not properties.get(key):
                 patch[key] = value
