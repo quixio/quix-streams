@@ -39,7 +39,8 @@ class AsOfJoin(Join):
         merger = self._merger
 
         def left_func(value, key, timestamp, headers):
-            if right_value := tx(right).get_latest(timestamp=timestamp, prefix=key):
+            right_value = tx(right).get_latest(timestamp=timestamp, prefix=key)
+            if right_value is not None and right_value != {}:
                 return merger(value, right_value)
             return DISCARDED if is_inner_join else merger(value, None)
 
