@@ -478,6 +478,7 @@ class TestInfluxDB3Sink:
             datetime.datetime(
                 2021, 7, 1, 0, 0, 0, 123456, tzinfo=datetime.timezone.utc
             ),
+            datetime.datetime(2021, 7, 1, 0, 0, 0, 123456),
         ),
     )
     def test_valid_timestamps(self, influxdb3_sink_factory, time, caplog):
