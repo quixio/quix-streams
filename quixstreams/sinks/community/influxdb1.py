@@ -1,7 +1,7 @@
 import logging
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Callable, Iterable, Literal, Mapping, Optional, Union, get_args
 
 from quixstreams.models import HeadersTuples
@@ -30,8 +30,8 @@ TimePrecision = Literal["ms", "ns", "us", "s"]
 TIME_PRECISION_LEN = {
     "s": 10,
     "ms": 13,
-    "ns": 16,
-    "us": 19,
+    "us": 16,
+    "ns": 19,
 }
 
 InfluxDBValueMap = dict[str, Union[str, int, float, bool]]
@@ -176,7 +176,7 @@ class InfluxDB1Sink(BatchingSink):
         self._tags_keys = _tags_callable(tags_keys)
         self._time_setter = _time_callable(time_setter)
         self._include_metadata_tags = include_metadata_tags
-        self._time_precision = self._TIME_PRECISIONS[time_precision]
+        self._time_precision = time_precision
         self._batch_size = batch_size
         self._allow_missing_fields = allow_missing_fields
         self._convert_ints_to_floats = convert_ints_to_floats
@@ -295,7 +295,8 @@ class InfluxDB1Sink(BatchingSink):
             try:
                 _start = time.monotonic()
                 self._client.write_points(
-                    points=records, time_precision=self._time_precision
+                    points=records,
+                    time_precision=self._TIME_PRECISIONS[self._time_precision],
                 )
                 elapsed = round(time.monotonic() - _start, 2)
                 logger.info(
@@ -319,7 +320,7 @@ def _ts_min_default(timestamp: Union[int, str, datetime]):
     elif isinstance(timestamp, str):
         return "~"  # lexicographically largest ASCII char
     elif isinstance(timestamp, datetime):
-        return datetime.max.replace(tzinfo=timezone.utc)
+        return datetime.max.replace(tzinfo=timestamp.tzinfo)
 
 
 def _ts_max_default(timestamp: Union[int, str, datetime]):
@@ -328,7 +329,7 @@ def _ts_max_default(timestamp: Union[int, str, datetime]):
     elif isinstance(timestamp, str):
         return ""
     elif isinstance(timestamp, datetime):
-        return datetime.min.replace(tzinfo=timezone.utc)
+        return datetime.min.replace(tzinfo=timestamp.tzinfo)
 
 
 def _measurement_callable(setter: MeasurementSetter) -> MeasurementCallable:
