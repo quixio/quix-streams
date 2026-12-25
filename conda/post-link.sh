@@ -12,4 +12,5 @@ $PREFIX/bin/pip install \
 'httpx>=0.28.1' \
 'paho-mqtt>=2.1.0,<3' \
 'pymysql>=1.0,<2' \
-'mysql-replication>=1.0.17,<1.0.18'
+'mysql-replication>=1.0.17,<1.0.18' \
+'apache-iotdb>=2.0.12,<3'

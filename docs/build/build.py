@@ -136,6 +136,7 @@ doc_map = {
             "quixstreams.sinks.community.bigquery",
             "quixstreams.sinks.community.elasticsearch",
             "quixstreams.sinks.community.iceberg",
+            "quixstreams.sinks.community.iotdb",
             "quixstreams.sinks.community.kinesis",
             "quixstreams.sinks.community.mongodb",
             "quixstreams.sinks.community.mqtt",

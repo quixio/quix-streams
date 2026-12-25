@@ -44,6 +44,7 @@ all = [
     "neo4j>=5.27.0,<7",
     "pymongo>=4.11,<5",
     "pandas>=1.5.0,<4.0",
+    "apache-iotdb>=2.0.12,<3",
     "elasticsearch>=8.17,<10",
     "influxdb>=5.3,<6",
     "python-dateutil>=2.8.2,<5",
@@ -66,6 +67,7 @@ aws = ["boto3>=1.35.65,<2.0", "boto3-stubs>=1.35.65,<2.0"]
 azure = ["azure-storage-blob>=12.24.0,<12.31"]
 neo4j = ["neo4j>=5.27.0,<7"]
 mongodb = ["pymongo>=4.11,<5"]
+iotdb = ["apache-iotdb>=2.0.12,<3"]
 pandas = ["pandas>=1.5.0,<4.0"]
 elasticsearch = ["elasticsearch>=8.17,<10"]
 tdengine = ["python-dateutil>=2.8.2,<5"]
