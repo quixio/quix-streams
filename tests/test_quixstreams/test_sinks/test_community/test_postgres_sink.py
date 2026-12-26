@@ -1067,3 +1067,43 @@ def test_sink_on_conflict_do_nothing_with_metadata(
     assert (
         row_count == 1
     ), f"Expected 1 row (duplicate silently dropped), got {row_count}"
+
+
+def test_sink_primary_key_same_table_in_another_schema(
+    sink_app_factory,
+    postgres_sink_factory,
+    resource_source_factory,
+    postgres_connection,
+):
+    """A primary key of the same name in another schema must not be picked up."""
+    with postgres_connection.cursor() as cursor:
+        cursor.execute("DROP SCHEMA IF EXISTS other CASCADE")
+        cursor.execute("CREATE SCHEMA other")
+        cursor.execute(
+            f"CREATE TABLE other.{DEFAULT_TABLE_NAME} (hostname TEXT PRIMARY KEY)"
+        )
+        cursor.execute(f"CREATE TABLE {DEFAULT_TABLE_NAME} (hostname TEXT PRIMARY KEY)")
+    postgres_connection.commit()
+
+    sink = postgres_sink_factory(
+        primary_key_columns="hostname",
+        upsert_on_primary_key=True,
+        include_metadata=False,
+    )
+    assert sink.get_current_primary_key_columns(DEFAULT_TABLE_NAME) == ["hostname"]
+
+    data = [
+        {
+            "event_time": 1752158109872,
+            "hostname": "host_0",
+            "resource": "CPU",
+            "used_percent": 91.61,
+        }
+    ]
+    app = sink_app_factory(resource_source_factory(data), sink)
+    app.run(count=len(data))
+    with postgres_connection.cursor() as cursor:
+        cursor.execute(f"SELECT hostname FROM {DEFAULT_TABLE_NAME}")
+        rows = cursor.fetchall()
+    postgres_connection.commit()
+    assert rows == [("host_0",)]
