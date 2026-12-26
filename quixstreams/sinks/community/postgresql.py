@@ -404,15 +404,23 @@ class PostgreSQLSink(BatchingSink):
             # We must de-duplicate based on primary keys, else an exception is thrown.
             # We take the "latest" values of each based on original read order.
             rows = {tuple(row[pk] for pk in pks): row for row in rows}.values()
-            upsert_stub = sql.SQL(
-                "ON CONFLICT ({pks}) DO UPDATE SET {non_pk_cols}"
-            ).format(
+            non_pk_cols = [col for col in columns if col not in pks]
+            # With only primary key columns there is nothing to update.
+            action = (
+                sql.SQL("UPDATE SET {}").format(
+                    sql.SQL(", ").join(
+                        sql.SQL("{col} = EXCLUDED.{col}").format(
+                            col=sql.Identifier(col)
+                        )
+                        for col in non_pk_cols
+                    )
+                )
+                if non_pk_cols
+                else sql.SQL("NOTHING")
+            )
+            upsert_stub = sql.SQL("ON CONFLICT ({pks}) DO {action}").format(
                 pks=sql.SQL(", ").join(map(sql.Identifier, pks)),
-                non_pk_cols=sql.SQL(", ").join(
-                    sql.SQL("{col} = EXCLUDED.{col}").format(col=sql.Identifier(col))
-                    for col in columns
-                    if col not in pks
-                ),
+                action=action,
             )
             query = sql.SQL(" ").join([query, upsert_stub])
         elif self._on_conflict_do_nothing:
