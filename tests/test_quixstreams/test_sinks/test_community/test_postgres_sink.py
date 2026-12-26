@@ -1067,3 +1067,35 @@ def test_sink_on_conflict_do_nothing_with_metadata(
     assert (
         row_count == 1
     ), f"Expected 1 row (duplicate silently dropped), got {row_count}"
+
+
+def test_sink_upsert_only_primary_key_columns(
+    sink_app_factory,
+    postgres_sink_factory,
+    resource_source_factory,
+    postgres_connection,
+):
+    """Rows made of primary key columns only have nothing to update on conflict."""
+    data = [
+        {"hostname": "host_0", "resource": "CPU"},
+        {"hostname": "host_0", "resource": "RAM"},
+        {"hostname": "host_0", "resource": "CPU"},
+    ]
+    for _ in range(2):
+        app = sink_app_factory(
+            resource_source_factory(data),
+            postgres_sink_factory(
+                primary_key_columns=["hostname", "resource"],
+                upsert_on_primary_key=True,
+                include_metadata=False,
+            ),
+        )
+        app.run(count=len(data))
+
+    with postgres_connection.cursor() as cursor:
+        cursor.execute(
+            f"SELECT hostname, resource FROM {DEFAULT_TABLE_NAME} ORDER BY resource"
+        )
+        rows = cursor.fetchall()
+    postgres_connection.commit()
+    assert rows == [("host_0", "CPU"), ("host_0", "RAM")]
