@@ -77,6 +77,8 @@ As-of join supports the following joining strategies:
 - `inner` - emit the output for the left record only when the match is found (default)
 - `left` - emit the result for each left record even without matches on the right side
 
+A right record with the value `None` or `{}` counts as no match.
+
 #### Merging records together
 When the match is found, the two records are merged according to the `on_merge` parameter.  
 

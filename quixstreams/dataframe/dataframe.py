@@ -1881,6 +1881,7 @@ class StreamingDataFrame:
         :param how: the join strategy. Can be one of:
           - "inner" - emit the output for the left record only when the match is found (default)
           - "left" - emit the result for each left record even without matches on the right side
+          A right value of `None` or `{}` counts as no match.
           Default - `"inner"`.
 
         :param on_merge: how to merge the matched records together assuming they are dictionaries:
