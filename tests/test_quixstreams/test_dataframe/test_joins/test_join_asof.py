@@ -163,6 +163,31 @@ class TestStreamingDataFrameJoinAsOf:
         joined_value = publish(joined_sdf, left_topic, value=2, key=b"key", timestamp=2)
         assert joined_value == [({"left": 2, "right": 1}, b"key", 2, None)]
 
+    @pytest.mark.parametrize("how", ["inner", "left"])
+    @pytest.mark.parametrize("right", [0, 0.0, False, "", []])
+    def test_falsy_right_value(
+        self,
+        topic_manager_topic_factory,
+        create_sdf,
+        assign_partition,
+        publish,
+        how,
+        right,
+    ):
+        left_topic = topic_manager_topic_factory()
+        right_topic = topic_manager_topic_factory()
+        left_sdf, right_sdf = create_sdf(left_topic), create_sdf(right_topic)
+
+        def on_merge(left, right):
+            return {"left": left, "right": right}
+
+        joined_sdf = left_sdf.join_asof(right_sdf, how=how, on_merge=on_merge)
+        assign_partition(right_sdf)
+
+        publish(joined_sdf, right_topic, value=right, key=b"key", timestamp=1)
+        joined_value = publish(joined_sdf, left_topic, value=2, key=b"key", timestamp=2)
+        assert joined_value == [({"left": 2, "right": right}, b"key", 2, None)]
+
     def test_grace_ms(
         self,
         topic_manager_topic_factory,
