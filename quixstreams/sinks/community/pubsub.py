@@ -138,11 +138,16 @@ class PubSubSink(BaseSink):
         """
         Wait for all publish operations to complete successfully.
         """
-        for futures in self._futures.values():
-            result = concurrent.futures.wait(
-                futures,
-                timeout=self._flush_timeout,
-                return_when=concurrent.futures.FIRST_EXCEPTION,
-            )
-            if result.not_done or any(f.exception() for f in result.done):
-                raise SinkBackpressureError(retry_after=5.0)
+        try:
+            for futures in self._futures.values():
+                result = concurrent.futures.wait(
+                    futures,
+                    timeout=self._flush_timeout,
+                    return_when=concurrent.futures.FIRST_EXCEPTION,
+                )
+                if result.not_done or any(f.exception() for f in result.done):
+                    raise SinkBackpressureError(retry_after=5.0)
+        finally:
+            # Always drop the futures: after a failure, the checkpoint is replayed and
+            # its messages are published again.
+            self._futures.clear()
